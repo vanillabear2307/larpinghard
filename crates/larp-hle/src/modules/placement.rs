@@ -318,16 +318,17 @@ pub fn title_thread() {
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
-/// Whether title threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`.
+/// Whether title threads get [`FTZ_DAZ`]: opt-in via `LARP_DENORMALS=flush`
+/// (off by default to avoid floating-point edge cases on world entry).
 fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        let flush = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("flush"));
         tracing::info!(
-            flush = !keep,
-            "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=keep turns it off)"
+            flush,
+            "title threads: denormal float flushing (LARP_DENORMALS=flush enables FTZ/DAZ)"
         );
-        !keep
+        flush
     })
 }
 
