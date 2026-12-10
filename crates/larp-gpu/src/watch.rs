@@ -848,10 +848,27 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if g.protected.range(first..last).count() == last - first {
         return 0;
     }
-    let known = |b: &usize| {
-        g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(b) || g.alias_of.contains_key(b)
-    };
-    if (first..last).all(|b| known(&b)) { 2 } else { 3 }
+    let mut all_known = true;
+    let mut any_absent = false;
+    for b in first..last {
+        if g.absent.contains(&b) {
+            any_absent = true;
+            continue;
+        }
+        let known_present = g.protected.contains(&b)
+            || g.views.contains(&b)
+            || g.alias.contains_key(&b)
+            || g.alias_of.contains_key(&b);
+        if !known_present {
+            all_known = false;
+            break;
+        }
+    }
+    if all_known {
+        if any_absent { 2 } else { 4 }
+    } else {
+        3
+    }
 }
 
 /// Sets one block's protection; true if it was set.
