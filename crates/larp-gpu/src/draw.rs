@@ -3896,13 +3896,10 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
-            return Some(gpu);
-        }
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
         if !admit_heap_pass_frame(&FRAME, frame) {
             return Some(gpu);
         }
+        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
