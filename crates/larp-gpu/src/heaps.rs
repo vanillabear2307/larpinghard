@@ -245,7 +245,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let release_spare = kind == Kind::Card as usize && give_back() && crate::cardmem::pressed();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (release_spare || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None
@@ -258,6 +259,18 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// `LARP_HEAPS_GIVE_BACK` (on by default; `=0` keeps one empty spare card heap
+/// even near the VRAM budget): releases empty card heaps immediately when
+/// VRAM usage reaches 90% of budget.
+fn give_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_HEAPS_GIVE_BACK").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "heaps: release spare card heaps at 90% VRAM budget (LARP_HEAPS_GIVE_BACK)");
+        on
+    })
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

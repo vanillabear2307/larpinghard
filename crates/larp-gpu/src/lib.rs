@@ -22,6 +22,8 @@ mod aftermath;
 mod allocators;
 mod amdgen;
 mod askwhy;
+mod background;
+mod foldsends;
 mod texheap;
 mod barriers;
 mod byteviews;

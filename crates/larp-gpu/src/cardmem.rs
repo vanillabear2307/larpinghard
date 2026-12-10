@@ -180,6 +180,13 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Whether the card's memory use is near or past its budget (90% of budget
+/// or past [`Figures::target`]). Used by `crate::heaps` (`LARP_HEAPS_GIVE_BACK`)
+/// to release even the last spare card heap under VRAM pressure.
+pub(crate) fn pressed() -> bool {
+    figures().is_some_and(|f| f.budget > 0 && (f.used >= f.target() || f.used.saturating_mul(10) >= f.budget.saturating_mul(9)))
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
