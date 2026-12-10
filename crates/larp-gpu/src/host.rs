@@ -2232,8 +2232,14 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately` and `kept_lately`.
+const HELD_LATELY: usize = 16;
+const KEPT_LATELY: usize = 16;
+
+#[inline]
+fn kept_slot(raw: usize) -> usize {
+    ((raw >> 4) ^ (raw >> 12)) & (KEPT_LATELY - 1)
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -2249,6 +2255,9 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Direct-mapped lock-free cache of COM pointers already retained in
+    /// `Deferred::kept_ids`, cleared under `deferred` in [`HostList::clear`].
+    kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6608,6 +6617,7 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                kept_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10549,6 +10559,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -11752,29 +11765,48 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let raw = object.as_raw() as usize;
+        let slot = &self.kept_lately[kept_slot(raw)];
+        if slot.load(Ordering::Relaxed) == raw {
+            return;
+        }
         let mut deferred = self.deferred();
-        // Once per list: a pipeline and its root signature are named at
-        // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(raw)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        slot.store(raw, Ordering::Relaxed);
     }
 
     /// Keeps two related COM objects (`pso`, `root`) under a single `deferred` lock,
-    /// skipping COM `cast` whenever the raw pointer is already retained.
+    /// skipping the lock entirely when both pointers hit `kept_lately`.
     pub(crate) fn keep_pair(&self, first: &impl Interface, second: &impl Interface) {
-        let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(first.as_raw() as usize)
-            && let Ok(obj) = first.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(obj);
+        let raw1 = first.as_raw() as usize;
+        let raw2 = second.as_raw() as usize;
+        let slot1 = &self.kept_lately[kept_slot(raw1)];
+        let slot2 = &self.kept_lately[kept_slot(raw2)];
+        let hit1 = slot1.load(Ordering::Relaxed) == raw1;
+        let hit2 = slot2.load(Ordering::Relaxed) == raw2;
+        if hit1 && hit2 {
+            return;
         }
-        if deferred.kept_ids.insert(second.as_raw() as usize)
-            && let Ok(obj) = second.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(obj);
+        let mut deferred = self.deferred();
+        if !hit1 {
+            if deferred.kept_ids.insert(raw1)
+                && let Ok(obj) = first.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(obj);
+            }
+            slot1.store(raw1, Ordering::Relaxed);
+        }
+        if !hit2 {
+            if deferred.kept_ids.insert(raw2)
+                && let Ok(obj) = second.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(obj);
+            }
+            slot2.store(raw2, Ordering::Relaxed);
         }
     }
 

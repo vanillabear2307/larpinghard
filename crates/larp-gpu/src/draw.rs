@@ -2079,8 +2079,44 @@ struct Had {
     kind: u8,
     /// A view's address or a table's handle.
     value: u64,
-    /// A block of constants.
-    words: Vec<u32>,
+    /// Inline storage for up to 32 user-data dwords (zero heap alloc on hot draw paths).
+    inline_words: [u32; 32],
+    inline_len: u8,
+    /// Overflow storage only when a root constant block exceeds 32 dwords.
+    extra_words: Vec<u32>,
+}
+
+impl Had {
+    #[inline]
+    fn words(&self) -> &[u32] {
+        if self.extra_words.is_empty() {
+            &self.inline_words[..self.inline_len as usize]
+        } else {
+            &self.extra_words
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u32] {
+        if self.extra_words.is_empty() {
+            &mut self.inline_words[..self.inline_len as usize]
+        } else {
+            &mut self.extra_words
+        }
+    }
+
+    #[inline]
+    fn set_words(&mut self, values: &[u32]) {
+        if values.len() <= 32 {
+            self.extra_words.clear();
+            self.inline_words[..values.len()].copy_from_slice(values);
+            self.inline_len = values.len() as u8;
+        } else {
+            self.inline_len = 0;
+            self.extra_words.clear();
+            self.extra_words.extend_from_slice(values);
+        }
+    }
 }
 
 /// The root arguments the host list has, by bind point (graphics, compute)
@@ -2158,8 +2194,9 @@ impl Sent {
         }
     }
 
-    /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
+    /// Sets the constants `values` at root parameter `param`, uploading only
+    /// the minimal changed dword span `[first..=last]` when the parameter
+    /// already holds constants of the same length.
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
@@ -2167,21 +2204,35 @@ impl Sent {
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
-            add(N::RootConstantsSame, 1);
-            return;
-        }
-        had.kind = Arg::Constants as u8;
-        had.words.clear();
-        had.words.extend_from_slice(values);
+        let (offset, count) = if had.kind == Arg::Constants as u8 && had.words().len() == values.len() {
+            let prev = had.words();
+            let mut first = 0usize;
+            while first < values.len() && prev[first] == values[first] {
+                first += 1;
+            }
+            if first == values.len() {
+                add(N::RootConstantsSame, 1);
+                return;
+            }
+            let mut last = values.len() - 1;
+            while last > first && prev[last] == values[last] {
+                last -= 1;
+            }
+            had.words_mut()[first..=last].copy_from_slice(&values[first..=last]);
+            (first, last - first + 1)
+        } else {
+            had.kind = Arg::Constants as u8;
+            had.set_words(values);
+            (0, values.len())
+        };
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let l = &list.list;
+        // SAFETY: the caller's; `[offset..offset + count]` lies within `values`.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count as u32, values.as_ptr().add(offset).cast(), offset as u32);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count as u32, values.as_ptr().add(offset).cast(), offset as u32);
             }
         }
     }
