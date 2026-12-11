@@ -483,6 +483,7 @@ pub fn status() -> String {
         }
         crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
+        crate::dlss::XESS => "NVIDIA Image Scaling on XeSS's picture.".to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
 }

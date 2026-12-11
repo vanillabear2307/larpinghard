@@ -324,10 +324,20 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
-    // Each upscaler readied by itself: one missing leaves the other.
+    // Each upscaler readied by itself: one missing leaves the other. XeSS is
+    // loaded lazily when picked so a run that never picks it never loads Intel's DLL.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare())] {
-        match prepared {
+    let tried: [(u32, &str, fn() -> Result<String, String>); 3] = [
+        (dlss::DLSS, "DLSS", dlss::prepare),
+        (dlss::FSR, "FSR", larp_hle::fsr::prepare),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare),
+    ];
+    for (upscaler, name, prepare) in tried {
+        if upscaler == dlss::XESS && ready {
+            println!("dlss           {name}: loaded when it is picked");
+            continue;
+        }
+        match prepare() {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
                 ready = true;
@@ -339,7 +349,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS nor FSR is there");
+        not_used("none of DLSS, FSR and XeSS is there");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
