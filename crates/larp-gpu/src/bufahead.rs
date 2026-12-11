@@ -55,13 +55,9 @@ fn mode() -> u8 {
     *M.get_or_init(|| {
         let v = std::env::var("LARP_BUFFER_AHEAD").unwrap_or_default();
         let m = match v.trim() {
-            "0" | "off" => 0,
+            "" | "0" | "off" => 0,
             "report" => 1,
-            // Flight F1-stall-bus-alias (cnf-extras):
-            // the 1 ms+ fetches are the copy's creation (99.3 % of their time,
-            // 91 % off the processor), and the lead from the view write to the
-            // draw is 5 ms+ for 98.9 % of them: made real.
-            "" | "1" | "on" => 2,
+            "1" | "on" => 2,
             other => {
                 tracing::warn!(value = other, "LARP_BUFFER_AHEAD: report or 1; anything else is off");
                 0

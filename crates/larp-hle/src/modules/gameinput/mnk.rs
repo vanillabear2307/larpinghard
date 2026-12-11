@@ -635,7 +635,165 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
-/// Asks for raw mouse input on the title's window (its own thread).
+/// Dedicated raw-mouse thread (`LARP_MOUSE_THREAD=1`): message-only window
+/// registered with `RIDEV_INPUTSINK` so raw mouse deltas are never dropped
+/// after Alt+Tab / pause-menu focus changes or stolen by overlays.
+mod raw_thread {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Once, OnceLock};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    const REGISTER_AGAIN: u32 = wm::WM_APP + 0x2c1;
+    static OWNS: AtomicBool = AtomicBool::new(false);
+    static SINK: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn wanted() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_MOUSE_THREAD").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            })
+        })
+    }
+
+    pub(super) fn take_over() -> bool {
+        if !wanted() {
+            return false;
+        }
+        static START: Once = Once::new();
+        let mut first = false;
+        START.call_once(|| {
+            first = true;
+            start();
+        });
+        if !OWNS.load(Ordering::Acquire) {
+            return false;
+        }
+        if !first {
+            re_register();
+        }
+        true
+    }
+
+    pub(super) fn re_register() {
+        let hwnd = SINK.load(Ordering::Acquire);
+        if hwnd != 0 && OWNS.load(Ordering::Acquire) {
+            // SAFETY: posted to our own message-only window.
+            unsafe { wm::PostMessageW(hwnd as HWND, REGISTER_AGAIN, 0, 0) };
+        }
+    }
+
+    fn register(hwnd: HWND) -> bool {
+        use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        // SAFETY: one valid entry for this thread's window.
+        unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+    }
+
+    unsafe extern "system" fn sink(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+        match message {
+            wm::WM_INPUT => {
+                if super::mouse_captured() && super::focused() {
+                    super::on_raw_input(lparam);
+                }
+            }
+            REGISTER_AGAIN => {
+                if !register(hwnd) {
+                    tracing::warn!(
+                        error = %std::io::Error::last_os_error(),
+                        "mouse and keyboard: raw mouse thread re-registration refused"
+                    );
+                }
+                return 0;
+            }
+            _ => {}
+        }
+        // SAFETY: default handler for our message-only window.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    fn start() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), &'static str>>(1);
+        let spawned = std::thread::Builder::new().name("larp raw mouse".into()).spawn(move || {
+            // SAFETY: creates a message-only window owned by this thread and runs its message loop.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                let instance = GetModuleHandleW(std::ptr::null());
+                let class: Vec<u16> = "LarpRawMouse\0".encode_utf16().collect();
+                let wc = wm::WNDCLASSW {
+                    lpfnWndProc: Some(sink),
+                    hInstance: instance,
+                    lpszClassName: class.as_ptr(),
+                    ..std::mem::zeroed()
+                };
+                if wm::RegisterClassW(&wc) == 0 {
+                    let _ = tx.send(Err("window class refused"));
+                    return;
+                }
+                let hwnd = wm::CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    wm::HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    let _ = tx.send(Err("message-only window refused"));
+                    return;
+                }
+                if !register(hwnd) {
+                    wm::DestroyWindow(hwnd);
+                    let _ = tx.send(Err("RegisterRawInputDevices refused"));
+                    return;
+                }
+                SINK.store(hwnd as usize, Ordering::Release);
+                OWNS.store(true, Ordering::Release);
+                let _ = tx.send(Ok(()));
+                let mut msg: wm::MSG = std::mem::zeroed();
+                while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    wm::DispatchMessageW(&msg);
+                }
+                OWNS.store(false, Ordering::Release);
+            }
+        });
+        if spawned.is_err() {
+            tracing::warn!("mouse and keyboard: raw mouse thread failed to spawn; falling back to game window");
+            return;
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(())) => tracing::info!(
+                "mouse and keyboard: raw mouse input on dedicated thread (LARP_MOUSE_THREAD=1)"
+            ),
+            Ok(Err(why)) => tracing::warn!(
+                why,
+                "mouse and keyboard: raw mouse thread did not start; falling back to game window"
+            ),
+            Err(_) => tracing::warn!(
+                "mouse and keyboard: raw mouse thread timed out; falling back to game window"
+            ),
+        }
+    }
+}
+
+/// Asks for raw mouse input on the title's window (its own thread), or hands
+/// off to the dedicated raw-mouse thread when `LARP_MOUSE_THREAD=1`.
 pub(crate) fn register_raw_mouse(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     if !native_mouse_allowed() || hwnd.is_null() {
@@ -646,6 +804,9 @@ pub(crate) fn register_raw_mouse(hwnd: HWND) {
         return;
     }
     GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
+    if raw_thread::take_over() {
+        return;
+    }
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01,
         usUsage: 0x02,
@@ -761,6 +922,7 @@ fn apply_capture(capture: bool) {
         // Buttons already down (the click that took it) stay the player's own.
         SWALLOWED.store(LATCHED.load(Ordering::Relaxed), Ordering::Relaxed);
         refresh_cursor_clip(hwnd);
+        raw_thread::re_register();
         tracing::info!("mouse and keyboard: mouse captured");
     } else {
         SWALLOWED.store(0, Ordering::Relaxed);

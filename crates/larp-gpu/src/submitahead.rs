@@ -1,4 +1,4 @@
-﻿//! `LARP_SUBMIT_AHEAD` (on by default since the 1.3 playtest, `=0` off): the title's queue
+//! `LARP_SUBMIT_AHEAD` (on by default since the 1.3 playtest, `=0` off): the title's queue
 //! calls are run by a thread of the layer's own (`larp-submit-ahead`), in the
 //! order the title made them, and the title's `ExecuteCommandLists` returns
 //! once its lists' host sides are taken.
@@ -76,15 +76,12 @@ fn opted(var: &str) -> bool {
     })
 }
 
-/// Whether the title's queue calls run on the layer's thread (`LARP_SUBMIT_AHEAD`, on by default
-/// since the 1.3 playtest: a laptop CPU spent 10-20 ms a frame preparing submissions; `=0` turns it off).
+/// Whether the title's queue calls run on the layer's thread (`LARP_SUBMIT_AHEAD=1`,
+/// opt-in to avoid thread contention on 6-core CPUs).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| {
-            let v = v.trim();
-            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-        }) {
+        if !opted("LARP_SUBMIT_AHEAD") {
             return false;
         }
         if !crate::host::late() {
