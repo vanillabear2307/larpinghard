@@ -23,6 +23,7 @@ mod allocators;
 mod amdgen;
 mod askwhy;
 mod background;
+mod bufahead;
 mod foldsends;
 mod submitahead;
 mod texheap;

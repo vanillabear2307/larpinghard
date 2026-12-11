@@ -4531,14 +4531,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
-                Some(fed) => fed,
-                None => Arc::new(mirrored(key.0, bytes)?),
-            },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
+        let copy = {
+            crate::bufahead::creating();
+            match plan {
+                Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+                Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+                Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
+                    Some(fed) => fed,
+                    None => Arc::new(mirrored(key.0, bytes)?),
+                },
+                Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
+            }
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -4886,6 +4889,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    crate::bufahead::creating();
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {

@@ -13444,6 +13444,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let logged_frames = (self.intervals.len() as f64).max(frames);
             self.intervals_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
@@ -13553,7 +13554,7 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::foldsends::report();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(logged_frames);
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

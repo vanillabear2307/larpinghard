@@ -54,7 +54,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                if aniso16() { 16 } else { self.anisotropy.clamp(1, 16) }
             } else {
                 1
             },
@@ -69,6 +69,18 @@ impl Fields {
             },
         }
     }
+}
+
+/// `LARP_ANISO_16` (on by default; `=0` leaves the title's 2x–8x anisotropy):
+/// promotes all console anisotropic samplers to 16x Anisotropic Filtering with
+/// zero shader or pipeline rebuild.
+fn aniso16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_ANISO_16").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(on, "samplers: promote anisotropic console samplers to 16x (LARP_ANISO_16)");
+        on
+    })
 }
 
 /// The console's sampler description (27 words): flags, magnification,
