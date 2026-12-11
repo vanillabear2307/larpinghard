@@ -2078,7 +2078,7 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {
-        std::iter::from_fn(|| queue.pop(rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
+        std::iter::from_fn(|| queue.pop(0, rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
     }
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {

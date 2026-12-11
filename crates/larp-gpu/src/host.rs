@@ -13553,6 +13553,7 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::foldsends::report();
+            crate::submitahead::line(frames);
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

@@ -129,6 +129,28 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// Owned COM reference to a live title fence, used when a queue's `Signal` or
+/// `Wait` is queued on `larp-submit-ahead` so the fence stays alive if the
+/// title releases its own reference first.
+pub(crate) struct FenceRef(usize);
+
+impl FenceRef {
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
@@ -154,6 +176,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         if crate::host::late() {
             drop(waiters);
+            // `LARP_SUBMIT_AHEAD`: the signal may be in a call not run yet.
+            crate::submitahead::drain(crate::submitahead::Drain::Fence);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

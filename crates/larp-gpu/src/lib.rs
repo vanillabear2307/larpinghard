@@ -24,6 +24,7 @@ mod amdgen;
 mod askwhy;
 mod background;
 mod foldsends;
+mod submitahead;
 mod texheap;
 mod barriers;
 mod byteviews;

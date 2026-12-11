@@ -261,13 +261,14 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     }
 }
 
-/// `LARP_HEAPS_GIVE_BACK` (on by default; `=0` keeps one empty spare card heap
-/// even near the VRAM budget): releases empty card heaps immediately when
-/// VRAM usage reaches 90% of budget.
+/// `LARP_HEAPS_GIVE_BACK` (off by default; `=1` releases the last spare card
+/// heap immediately at 90% VRAM budget). Off by default because releasing the
+/// last spare without a growth cooldown can cause repeated 128 MiB CreateHeap
+/// stalls on 12 GB cards.
 fn give_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_HEAPS_GIVE_BACK").is_ok_and(|v| v.trim() == "0");
+        let on = std::env::var("LARP_HEAPS_GIVE_BACK").is_ok_and(|v| v.trim() == "1");
         tracing::info!(on, "heaps: release spare card heaps at 90% VRAM budget (LARP_HEAPS_GIVE_BACK)");
         on
     })
