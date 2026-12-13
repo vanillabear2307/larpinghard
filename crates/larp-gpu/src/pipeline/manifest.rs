@@ -110,6 +110,11 @@ const RUNTIME_ONLY: [&str; 54] = [
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+/// Raw spellings already represented by the resolved translation settings.
+/// `LARP_HOST_FLOAT` is hashed as effective bits and `LARP_HOST_NVIDIA` as
+/// the probed host vendor; the latter environment variable is only used by
+/// the offline translate command, not runtime device selection.
+const TRANSLATION_SETTINGS_ENV: &[&str] = &["LARP_HOST_FLOAT", "LARP_HOST_NVIDIA"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,6 +592,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        && !TRANSLATION_SETTINGS_ENV.contains(&key.as_str())
 }
 
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
@@ -788,5 +794,18 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn resolved_translation_settings_are_not_hashed_as_raw_env() {
+        let base = blob_env(std::iter::empty());
+        let with_raw = blob_env(
+            [
+                (OsString::from("LARP_HOST_FLOAT"), OsString::from("1")),
+                (OsString::from("larp_host_nvidia"), OsString::from("0")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(with_raw, base);
     }
 }
