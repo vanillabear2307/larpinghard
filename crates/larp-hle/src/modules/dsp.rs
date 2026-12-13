@@ -88,6 +88,39 @@ const SPARE_KEPT: usize = 1;
 static LATE: AtomicU64 = AtomicU64::new(0);
 static FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the CPU convolution reverb is enabled. Read once so the audio
+/// command path does not query the process environment for every block.
+fn reverb_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn reverb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref())
+            && reverb_enabled_value(std::env::var("LARP_DSP_CONVOLVE").ok().as_deref());
+        if !enabled {
+            tracing::info!(
+                "audio DSP: CPU convolution reverb disabled (LARP_DSP_CONVOLVE/LARP_DSP_REVERB); passing dry input through"
+            );
+        }
+        enabled
+    })
+}
+
+/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+fn dry_passthrough(input: &[f32; conv::BLOCK], output: &mut [f32], gains: [f32; 2]) {
+    let gain_step = (gains[1] - gains[0]) / (conv::BLOCK as f32);
+    for (i, (&sample, out)) in input.iter().zip(output.iter_mut()).enumerate() {
+        *out = sample * (gains[0] + gain_step * i as f32);
+    }
+}
+
 fn wait_for_room(s: &Stream) {
     let mut spins = 0u32;
     while s.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
@@ -694,14 +727,18 @@ fn run(job: Job) {
                         std::slice::from_raw_parts_mut(output, conv::BLOCK),
                     )
                 };
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    c.process(in_arr, gains, out_slice);
-                }));
-                if ran.is_err() {
-                    tracing::error!("audio DSP: convolution panicked; outputting silence and disabling stream reverb");
-                    out_slice.fill(0.0);
-                    *conv = None;
-                    result = E_FAIL;
+                if reverb_enabled() {
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        c.process(in_arr, gains, out_slice);
+                    }));
+                    if ran.is_err() {
+                        tracing::error!("audio DSP: convolution panicked; outputting silence and disabling stream reverb");
+                        out_slice.fill(0.0);
+                        *conv = None;
+                        result = E_FAIL;
+                    }
+                } else {
+                    dry_passthrough(in_arr, out_slice, gains);
                 }
             }
             _ => {
@@ -740,5 +777,34 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverb_switch_defaults_on_and_accepts_off_values() {
+        assert!(reverb_enabled_value(None));
+        assert!(reverb_enabled_value(Some("1")));
+        assert!(reverb_enabled_value(Some("true")));
+        assert!(!reverb_enabled_value(Some("0")));
+        assert!(!reverb_enabled_value(Some("off")));
+        assert!(!reverb_enabled_value(Some(" false ")));
+        assert!(!reverb_enabled_value(Some("NO")));
+    }
+
+    #[test]
+    fn dry_bypass_preserves_input_and_gain_ramp() {
+        let input = [1.0f32; conv::BLOCK];
+        let mut output = [0.0f32; conv::BLOCK];
+        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!(
+            (output[conv::BLOCK - 1] - (0.25 + 0.5 * (conv::BLOCK - 1) as f32 / conv::BLOCK as f32))
+                .abs()
+                < 1e-6
+        );
     }
 }
