@@ -1,59 +1,44 @@
-//! `LARP_SUBMIT_AHEAD` (on by default since the 1.3 playtest, `=0` off): the title's queue
-//! calls are run by a thread of the layer's own (`larp-submit-ahead`), in the
-//! order the title made them, and the title's `ExecuteCommandLists` returns
-//! once its lists' host sides are taken.
+//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
+//! (`larp-submit-ahead`), preserving strict call order while letting the
+//! title's `ExecuteCommandLists` return as soon as host-side command lists are
+//! detached.
 //!
-//! Why (read 8 Dec 2026, run PERF-GF-base2, `LARP_CARD_TIMES`): the title's
-//! `ExecuteCommandLists` spent 8.3-9.4 ms a frame inside the layer, about 1 ms
-//! a call, on the title's own thread, preparing each submission
-//! (`Host::submit`: the steps, the fed heap's copies, textures, card copies,
-//! the host's `ExecuteCommandLists`). The card's idle between lists was
-//! 5.2-6.4 ms a frame, and most of it in about one stretch a frame before a
-//! submission was sent: 2.6-3.7 ms before the title's call, 1.0-1.2 ms after
-//! it while the layer prepared it. Time the layer spends on the title's thread
-//! delays the title's next calls, so part of "before the title's call" is the
-//! layer's too. Here the preparing runs beside the title's thread.
+//! Ported from LarpCity PR #5706 (`LARP_SUBMIT_AHEAD`, GPL-3.0-or-later) and
+//! adapted to VODKA's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
+//! `Releaser::Queue` pass accounting).
 //!
 //! What runs where:
-//! - On the title's thread, at its call: what reads the title's lists (their
-//!   host sides taken, as for a queue that holds a submission:
-//!   `crate::list::detach`, `detach_parts` from the first list cut at a wait
-//!   for a memory value; whether a list asked for the view pass; frame
-//!   generation's note of an upscaler dispatch). The title may reset its
-//!   lists once the call returns.
-//! - On `larp-submit-ahead`, in the order of the title's calls on all
-//!   queues: the rest of the submission as `crate::queue`'s `submit_cut` did
-//!   it at the call (`crate::queue::Ahead::run`), and the title's queue
-//!   `Signal`s and `Wait`s made while calls are still to run.
+//! - On the title's thread, at `ExecuteCommandLists`: what touches the title's
+//!   lists (`crate::list::detach`, `detach_parts` from the first list cut at a
+//!   memory-value wait, and frame-generation's note of an upscaler dispatch).
+//!   The title may reset its lists immediately once the call returns: the
+//!   detached host sides (`crate::list::Detached`: its `HostList`, upload
+//!   memory and draw state) are owned by the queued call, exactly as with a
+//!   submission a waiting queue holds (`Held::Run`, "the title may reset the
+//!   list meanwhile").
+//! - On `larp-submit-ahead`, in the order of the title's calls across all
+//!   queues: submission preparation and host `ExecuteCommandLists`
+//!   (`crate::queue::Ahead::run`), plus any queue `Signal` or `Wait` made while
+//!   queued calls are still pending.
 //!
-//! Where the title's thread waits for every call made so far to have run
-//! ([`drain`]): its present (the frame's work is behind it on the card, and
-//! what queues hold is run there), the last release of a queue, a queue's
-//! suspend, a blocking wait on a fence with no event (it settles the flights),
-//! and a submission on no queue. Nothing else of the title's sees a call run
-//! later: fences are set when the flights land, after the thread sent them,
-//! so a title that waits for its fence (by event or by reading its memory)
-//! waits for this thread too; the thread waits for nothing the title does.
+//! Drain points ([`drain`]) where the title thread waits until every call
+//! queued so far has executed: `PresentX`, final queue `Release`, blocking
+//! `SetEventOnCompletion` with no event handle, and a null-queue
+//! `ExecuteCommandLists`. (Upstream also drains on queue `Suspend`; this tree
+//! has no queue suspend method, so there is no such drain point here.)
+//! Fences still signal when their flights land after the worker submits them,
+//! so title fence waits remain ordered.
 //!
-//! What it changes: what the preparing reads of title memory and of the
-//! title's heap is read a little later than the call (still before the
-//! flight's fence is set): writes the title makes after its call to memory
-//! its submitted lists read, without waiting for them, may be seen by them.
-//! That is a race on the console too (the card reads title memory when it
-//! runs); the layer already accepts it for flights (`crate::host::late`).
+//! Lease lifetimes are thread-independent: [`keep_small`](crate::host)'s
+//! `(lease, list)` holds and `Deferred::copies_held` travel with the
+//! detached lists and are kept until the flight the worker's `execute_late`
+//! starts lands, whichever thread started it. `cardzones::frame()` runs on
+//! the title's present after the present drain, so no detached list can race
+//! it.
 //!
-//! `LARP_SUBMIT_AHEAD_MERGE=1` (off; only with the above): calls on one queue
-//! still waiting for the thread, one right behind the other with nothing
-//! between (no signal, wait or other queue's call), none with a list cut at a
-//! wait, go to the host as one submission (at most 64 title lists): one
-//! preparing, one flight, one wait for the copy queue, as if the title had
-//! made one call. Inside one submission a later list's steps may change what
-//! an earlier list sees (`crate::host::sendprep`), as within one call today.
-//!
-//! Not with `LARP_GPU_TIMING` (no flights) or `LARP_SEND_AS_PREPARED=1` (it
-//! reads the title's lists while it sends): then off, said once.
-//!
-//! A line every 5 s with the frame line ([`line`]).
+//! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
+//! Logs a periodic summary line alongside the frame line ([`line`]).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -61,62 +46,43 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-/// The most calls waiting for the thread: past it the title's call waits
-/// for one to run (counted).
+/// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// The most title lists a merged submission holds (`LARP_SUBMIT_AHEAD_MERGE`).
-const MOST_MERGED_LISTS: usize = 64;
-
-/// Whether an opt-in switch's value is on: `1`, `on`, `true`.
-fn opted(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    })
+/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+fn opted_value(v: &str) -> bool {
+    let v = v.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether the title's queue calls run on the layer's thread (`LARP_SUBMIT_AHEAD=1`,
-/// opt-in to avoid thread contention on 6-core CPUs).
+/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !opted("LARP_SUBMIT_AHEAD") {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {
-            tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): needs flights, and LARP_GPU_TIMING is set; off");
-            return false;
-        }
-        if std::env::var("LARP_SEND_AS_PREPARED").is_ok_and(|v| v.trim() == "1") {
-            tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): not with LARP_SEND_AS_PREPARED=1; off");
+            tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): requires late submission, and LARP_GPU_TIMING is set; off");
             return false;
         }
         tracing::info!(
-            merge = merge(),
-            "submit ahead (LARP_SUBMIT_AHEAD): the title's queue calls run in their order on the thread \
-             larp-submit-ahead; its ExecuteCommandLists returns once the lists' host sides are taken"
+            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+             ExecuteCommandLists returns once host lists are detached"
         );
         true
     })
 }
 
-/// `LARP_SUBMIT_AHEAD_MERGE=1`: calls right behind each other on one queue go as one.
-fn merge() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| opted("LARP_SUBMIT_AHEAD_MERGE"))
-}
-
-/// A call for the thread.
+/// A call queued for `larp-submit-ahead`.
 enum Work {
-    /// A title submission.
+    /// A detached title submission.
     Lists(crate::queue::Ahead),
-    /// A queue's `Signal` or `Wait`.
+    /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
 }
 
-/// The calls waiting for the thread, with when each was made; calls given
-/// and calls run, since the start.
+/// Pending calls in FIFO order, plus monotonic pushed/done counters.
 struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
@@ -124,16 +90,16 @@ struct Line {
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
-/// Told when a call joins [`LINE`] (the thread waits on it).
+/// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
-/// Told when calls have run (drains and a full line wait on it).
+/// Signalled when the worker completes work (wakes drains and full-queue waiters).
 static RAN: Condvar = Condvar::new();
-/// [`Line::pushed`] and [`Line::done`], for [`busy`] without the lock (set under it).
+/// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Whether this thread is `larp-submit-ahead`.
+    /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -141,13 +107,12 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether calls given to the thread have not all run: a queue's `Signal` or
-/// `Wait` made now goes behind them. False with the switch off.
+/// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
     on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
 }
 
-/// Where the title's thread waits for the calls made so far ([`drain`]).
+/// Reason the title thread drained the worker ([`drain`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Drain {
     Present = 0,
@@ -156,28 +121,25 @@ pub(crate) enum Drain {
     Other = 3,
 }
 
-// The counts since the last line.
+// Per-interval telemetry counters.
 const CALLS: usize = 0;
 const LISTS: usize = 1;
-const MERGED: usize = 2;
-const OTHER: usize = 3;
-const TAKE_US: usize = 4;
-const RUN_US: usize = 5;
-const DELAY_US: usize = 6;
-const DELAY_MOST_US: usize = 7;
-const QUEUED_MOST: usize = 8;
-const FULL: usize = 9;
-const FULL_US: usize = 10;
-/// Runs of the thread (a merged submission is one).
-const RUNS: usize = 11;
-/// Drains that waited, and their microseconds, by [`Drain`] (2 each).
-const DRAINS: usize = 12;
-/// Runs begun more than [`LATE_US`] after their call was made.
+const OTHER: usize = 2;
+const TAKE_US: usize = 3;
+const RUN_US: usize = 4;
+const DELAY_US: usize = 5;
+const DELAY_MOST_US: usize = 6;
+const QUEUED_MOST: usize = 7;
+const FULL: usize = 8;
+const FULL_US: usize = 9;
+const RUNS: usize = 10;
+/// Drains that waited, and their microseconds, by [`Drain`] (2 slots each).
+const DRAINS: usize = 11;
+/// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
 const N: usize = LATE + 1;
 
-/// A run begun this long after its call (8 ms, half a frame at 60) is counted late ([`LATE`]):
-/// what it reads of title memory is read that much after the title's call.
+/// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -186,20 +148,19 @@ fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Relaxed);
 }
 
-/// Starts the thread, once; false if there is none (the calls then run on
-/// the title's thread).
+/// Spawns `larp-submit-ahead` once; returns false if spawning failed (calls run inline).
 fn started() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
     *STARTED.get_or_init(|| match std::thread::Builder::new().name("larp-submit-ahead".into()).spawn(worker) {
         Ok(_) => true,
         Err(e) => {
-            tracing::warn!(error = %e, "submit ahead (LARP_SUBMIT_AHEAD): no thread; the title's calls run on its own");
+            tracing::warn!(error = %e, "submit ahead (LARP_SUBMIT_AHEAD): failed to spawn worker thread; running inline");
             false
         }
     })
 }
 
-/// Gives the thread a call, behind those given before.
+/// Enqueues `work` in FIFO order behind previously queued calls.
 fn push(work: Work) {
     if !started() {
         run(work);
@@ -222,7 +183,7 @@ fn push(work: Work) {
     GIVEN.notify_one();
 }
 
-/// A title submission whose lists' host sides were taken (from `began`).
+/// Enqueues a detached title submission (taken starting at `began`).
 pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
@@ -230,14 +191,14 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
-/// A queue's `Signal` or `Wait` behind the calls not run yet ([`busy`]).
+/// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
     push(Work::Call(Box::new(call)));
 }
 
-/// Waits until every call given to the thread before this one has run.
-/// Nothing on the thread itself, and nothing with the switch off.
+/// Waits until every call enqueued before this point has run.
+/// No-op on the worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
     if !busy() || WORKER.get() {
         return;
@@ -245,7 +206,6 @@ pub(crate) fn drain(why: Drain) {
     wait_all(why);
 }
 
-/// [`drain`] past its checks.
 fn wait_all(why: Drain) {
     let began = Instant::now();
     let mut line = lock();
@@ -268,45 +228,25 @@ fn run(work: Work) {
     }
 }
 
-/// `larp-submit-ahead`: runs the calls in the order they were given.
+/// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Where the title's submit thread stood (the title runs its render threads at the
-    // highest): it mostly waits, and each run is one the card may stand idle for.
-    // SAFETY: a plain call on our own thread.
+    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     loop {
-        let (mut work, at, mut taken) = {
+        let (work, at) = {
             let mut line = lock();
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
             let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at, 1u64)
-            // (the lock goes here; merging takes it again)
+            (work, at)
         };
-        if merge()
-            && let Work::Lists(first) = &mut work
-        {
-            let mut line = lock();
-            while matches!(line.queue.front(), Some((Work::Lists(_), _))) {
-                let Some((Work::Lists(next), next_at)) = line.queue.pop_front() else { break };
-                match first.absorb(next, MOST_MERGED_LISTS) {
-                    Ok(()) => {
-                        taken += 1;
-                        add(MERGED, 1);
-                    }
-                    Err(back) => {
-                        line.queue.push_front((Work::Lists(back), next_at));
-                        break;
-                    }
-                }
-            }
-        }
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
@@ -316,21 +256,21 @@ fn worker() {
         }
         let began = Instant::now();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
-            // As on the title's thread, where it could not unwind out of the call.
-            tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a title's queue call failed on larp-submit-ahead; ending");
+            // Mirror the title-thread FFI boundary where unwinding is impossible.
+            tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
             std::process::abort();
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
-            line.done += taken;
+            line.done += 1;
             DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();
     }
 }
 
-/// With the frame line: over `frames` frames since the last.
+/// Logs per-frame `LARP_SUBMIT_AHEAD` telemetry alongside the periodic frame line.
 pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
@@ -340,18 +280,16 @@ pub(crate) fn line(frames: f64) {
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let runs = s[RUNS].max(1);
     let drain = |d: Drain| (per(s[DRAINS + 2 * d as usize]), ms(s[DRAINS + 2 * d as usize + 1]));
-    let (present, fence, release, other) = (drain(Drain::Present), drain(Drain::Fence), drain(Drain::Release), drain(Drain::Other));
+    let (present, fence, release, other) =
+        (drain(Drain::Present), drain(Drain::Fence), drain(Drain::Release), drain(Drain::Other));
     tracing::info!(
-        "submit ahead (LARP_SUBMIT_AHEAD{}), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists, {:.1} \
-         merged into the one before) and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking \
-         the lists, {:.3} ms waiting for the calls to have run at the present ({:.1}), {:.3} at a fence ({:.1}), {:.3} \
-         at a queue's release ({:.1}), {:.3} elsewhere ({:.1}), {:.3} for room in a full line ({:.1}); on \
-         larp-submit-ahead {:.3} ms running them, a call begun {:.3} ms after it was made on average and {:.3} at \
-         most, {} runs begun over 8 ms after their call; at most {} calls waiting",
-        if merge() { ", _MERGE" } else { "" },
+        "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
+         and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
+         at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
+         {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
+         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
         per(s[CALLS]),
         per(s[LISTS]),
-        per(s[MERGED]),
         per(s[OTHER]),
         ms(s[TAKE_US]),
         present.1,
@@ -374,10 +312,24 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, push, wait_all};
+    use super::{Drain, Work, opted_value, push, wait_all};
     use std::sync::{Arc, Mutex};
 
-    /// Calls run in the order given, past a full line, and a drain returns once all have.
+    #[test]
+    fn opt_in_parsing_accepts_expected_values() {
+        assert!(opted_value("1"));
+        assert!(opted_value(" 1 "));
+        assert!(opted_value("on"));
+        assert!(opted_value("ON"));
+        assert!(opted_value("true"));
+        assert!(!opted_value("0"));
+        assert!(!opted_value("off"));
+        assert!(!opted_value("false"));
+        assert!(!opted_value(""));
+        assert!(!opted_value("2"));
+    }
+
+    /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
     #[test]
     fn calls_run_in_order_and_a_drain_waits_for_them() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -394,4 +346,3 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
     }
 }
-

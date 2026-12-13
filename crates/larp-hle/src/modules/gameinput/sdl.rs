@@ -58,8 +58,10 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
+/// matching native PlayStation HID (`super::playstation`). Not given to the
+/// title: guide, paddles, misc.
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -74,6 +76,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -91,6 +94,27 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
+
+/// Hints that keep SDL away from Sony's pads (its HIDAPI drivers and its
+/// gamepad list), so the layer's own HID reader (`playstation.rs`) owns them:
+/// only that reader sends the title's adaptive-trigger effects, light bar and
+/// PS5 rumble. SDL would otherwise read them first and the HID reader would
+/// stand aside (larpcity/larp's docs: "Not with SDL3.dll").
+const PS_TO_HID_HINTS: [(&CStr, &CStr); 3] = [
+    (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
+    (c"SDL_JOYSTICK_HIDAPI_PS5", c"0"),
+    (
+        c"SDL_GAMECONTROLLER_IGNORE_DEVICES",
+        c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2",
+    ),
+];
+
+/// Whether Sony's pads go to the HID reader rather than SDL: unless the
+/// PlayStation reader is off (`LARP_DUALSENSE=0`) or `LARP_DS_SDL=1`.
+fn ps_pads_to_hid() -> bool {
+    super::playstation::mode() != super::playstation::Mode::Off
+        && !std::env::var("LARP_DS_SDL").is_ok_and(|v| v.trim() == "1")
+}
 
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
@@ -204,6 +228,16 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+fn is_playstation_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("dualsense")
+        || lower.contains("dualshock")
+        || lower.contains("playstation")
+        || lower.contains("ps5")
+        || lower.contains("ps4")
+        || lower.contains("sony")
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -212,6 +246,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// Whether this pad is a PlayStation controller (DualSense / DualShock 4).
+    is_playstation: bool,
 }
 
 /// Between the thread and the source.
@@ -236,6 +272,10 @@ impl Source for Sdl {
         };
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
+    }
+
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        lock(&self.shared.pads)[slot].is_some_and(|p| p.is_playstation)
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -292,6 +332,12 @@ fn sdl() -> Result<(Api, String), String> {
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
+        if ps_pads_to_hid() {
+            for (name, value) in PS_TO_HID_HINTS {
+                (api.set_hint)(name.as_ptr(), value.as_ptr());
+            }
+            tracing::info!("host pads: PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble); LARP_DS_SDL=1 gives them to SDL");
+        }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
             (api.quit)();
@@ -330,15 +376,19 @@ struct Raw {
     axes: [i16; AXES],
 }
 
+fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    BUTTONS
+        .iter()
+        .filter(|&&(button, _)| pressed(button))
+        .fold(0, |all, (_, bit)| all | bit)
+}
+
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -471,7 +521,8 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            let is_playstation = is_playstation_name(&name);
+            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -485,6 +536,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                is_playstation,
             });
         }
     }
@@ -504,6 +556,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    is_playstation: is_playstation_name(&pad.name),
                 });
             }
         }
@@ -575,5 +628,38 @@ fn pump() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touchpad_click_and_back_both_map_to_view() {
+        const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
+        const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
+
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
+        assert_eq!(
+            buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
+            VIEW
+        );
+
+        let raw = Raw {
+            buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
+            axes: [0; AXES],
+        };
+        assert_eq!(raw.state().buttons, VIEW);
+        // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
+        assert_eq!(raw.down(), 0x0020);
+    }
+
+    #[test]
+    fn unmapped_sdl_buttons_do_not_leak_bits() {
+        // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
+        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
+        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
     }
 }

@@ -123,22 +123,57 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
+    let byte = |at: u64| -> usize {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
+        usize::from(unsafe { ((layout + at) as *const u8).read() })
     };
     // SAFETY: as above, its slot count.
     let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
+        [byte(10) + byte(11), byte(12) + byte(13), byte(15)]
     } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+        [byte(11), byte(13), byte(15)]
     };
+    let len = runs.iter().sum::<usize>();
+    if len == 0 {
+        return Some(count);
+    }
+    // Reserve once and validate the whole layout before publishing the
+    // new entries. This keeps per-entry pushes and bounds branches out of
+    // the regular table-build path.
+    let start = out.len();
+    out.reserve(len);
+    let mut spare = &mut out.spare_capacity_mut()[..len];
     let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
+    let mut highest = 0;
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
+        let (run, rest) = spare.split_at_mut(n);
+        spare = rest;
+        for entry in run {
+            // SAFETY: the layout's `len` words begin at +24.
+            let word = unsafe { (at as *const u32).read_unaligned() };
+            at += 4;
+            let index = word >> 16 & 0x3FF;
+            highest = highest.max(index);
+            entry.write(index | class << CLASS_SHIFT);
+        }
+    }
+    if highest < count {
+        // SAFETY: all `len` entries in the reserved prefix were written.
+        unsafe { out.set_len(start + len) };
+    } else {
+        append_valid_entries(layout, count, runs, out);
+    }
+    Some(count)
+}
+
+/// The malformed layout path compacts the valid entries in the same order.
+#[cold]
+fn append_valid_entries(layout: u64, count: u32, runs: [usize; 3], out: &mut Vec<u32>) {
+    let mut at = layout + 24;
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
         for _ in 0..n {
             // SAFETY: as above, the layout's words.
             let word = unsafe { (at as *const u32).read_unaligned() };
@@ -159,7 +194,39 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
-    Some(count)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_decode_appends_entries_and_fallback_omits_invalid_slots() {
+        let mut layout = [0u8; 32];
+        layout[8] = 6;
+        layout[11] = 1;
+        layout[13] = 1;
+        layout[26] = 1;
+        layout[30] = 4;
+        let decode = |layout: &[u8], out: &mut Vec<u32>| entries(Described::Transient(layout.as_ptr() as u64), out);
+        let mut decoded = vec![99];
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        let uav = UAV << CLASS_SHIFT;
+        assert_eq!(decoded, [99, 1, uav | 4, 1, uav | 4]);
+
+        decoded.clear();
+        layout[26] = 3;
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        assert_eq!(decoded, [3, uav | 4]);
+
+        decoded.clear();
+        layout[8] = 4;
+        layout[11] = 0;
+        layout[13] = 2;
+        assert_eq!(decode(&layout, &mut decoded), Some(4));
+        assert_eq!(decoded, [uav | 3]);
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -257,6 +324,28 @@ fn persistent() -> Option<&'static Persistent> {
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+}
+
+/// The device is about to write the view descriptors `[dst, dst + len)`
+/// (bytes): in a rewrite of a global table, each persistent table they meet is
+/// kept from draws until the rewrite ends.
+pub(crate) fn will_write(dst: u64, len: u64) {
+    if !crate::list::tables_rewriting() {
+        return;
+    }
+    let Some(p) = persistent() else {
+        return;
+    };
+    let end = dst + len;
+    if end <= p.low || dst >= p.high {
+        return;
+    }
+    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
+        if t.end > dst {
+            crate::list::table_writing(t.index);
+        }
+    }
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
@@ -375,7 +464,7 @@ const TOGETHER: u32 = 256;
 /// additions each); and only where a report is printed (a diagnostics
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
-#[inline]
+#[inline(always)]
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
@@ -384,6 +473,12 @@ pub(crate) fn add(n: N, by: u64) {
     if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
         return;
     }
+    add_slow(n, by);
+}
+
+#[cold]
+#[inline(never)]
+fn add_slow(n: N, by: u64) {
     LOCAL.with(|l| {
         let c = &l.counts[n as usize];
         c.set(c.get() + by);

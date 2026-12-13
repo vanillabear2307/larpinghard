@@ -27,6 +27,7 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
+    super::gameinput::shutdown();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -42,6 +43,10 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 }
 
 pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+/// Offline shader cache warming helpers (`larp prepare-shaders`).
+pub use larp_gpu::shader_cache::{
+    prepare_host_for_cache, stats as shader_cache_stats, warm_container,
+};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

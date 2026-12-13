@@ -26,8 +26,6 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
-/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION` (`ffxOverrideVersion`): chained to a
-/// creation, it pins the effect to one version id of [`versions`].
 pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
@@ -258,6 +256,15 @@ static API: OnceLock<Api> = OnceLock::new();
 /// The runtime, once [`prepare`] loaded it.
 pub fn api() -> Option<&'static Api> {
     API.get()
+}
+
+/// Whether the host device is removed. The runtime is then not called: its
+/// frame generation makes objects of the device, which a removed device
+/// does not make, and calls them through the null it was given (an access
+/// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
+/// `this` null, while the title's work had removed the device).
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.

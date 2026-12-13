@@ -19,6 +19,18 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// With `LARP_CAPTURE_SCENE=1`, read back the rendered scene plane directly
+/// instead of the swap-chain back buffer (avoids occluded swap-chain reads).
+pub(crate) fn scene_only() -> bool {
+    static SCENE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCENE.get_or_init(|| std::env::var_os("LARP_CAPTURE_SCENE").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+fn full_res() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var_os("LARP_CAPTURE_FULLRES").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -267,14 +279,15 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    let step = if full_res() { 1usize } else { 2usize };
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
+    // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -1162,6 +1175,7 @@ fn dump_one(
         (read, stencil)
     };
     let (read, stencil) = read;
+    list.note_gpu_work();
     list.close();
     host.execute(&[&list]);
     if let Some((buffer, footprint)) = stencil {

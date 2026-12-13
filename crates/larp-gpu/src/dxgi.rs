@@ -224,24 +224,10 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// lists a 1080p mode).
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
-pub(crate) fn display_size_override() -> Option<(u32, u32)> {
-    static OVERRIDE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        std::env::var("LARP_DISPLAY_SIZE")
-            .ok()
-            .and_then(|v| {
-                let (w, h) = v.trim().split_once(['x', 'X'])?;
-                let w = w.trim().parse::<u32>().ok()?;
-                let h = h.trim().parse::<u32>().ok()?;
-                (w >= 640 && h >= 360).then_some((w, h))
-            })
-    })
-}
-
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = display_size_override().unwrap_or((3840, 2160));
+        let size = (3840, 2160);
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })

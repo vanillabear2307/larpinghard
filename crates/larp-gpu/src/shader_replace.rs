@@ -132,6 +132,27 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// A replacement filename's 16 lowercase hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplacementHash(u64);
+
+impl ReplacementHash {
+    fn parse(hash: &str) -> Option<Self> {
+        if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(hash, 16).ok().map(Self)
+    }
+}
+
+impl std::fmt::Display for ReplacementHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+type ReplacementKey = (ReplacementHash, &'static str);
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -150,7 +171,7 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+static FOLDER: OnceLock<Result<HashMap<ReplacementKey, File>, String>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -161,9 +182,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-/// Fast-path flag: false while [`HEAP`] is empty so [`heap_structures`] avoids locking.
-static HEAP_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -184,8 +203,14 @@ struct Interface {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    // CS_FormulaOperation embeds the portable heap's null and constant-buffer slots.
+    if hash == "0aa7934094794dbf" && stage == "compute"
+        && !matches!(larp_shader::emit::view_heap_limit(), 0 | 999_999)
+    {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    files().get(&(ReplacementHash::parse(hash)?, stage))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -196,8 +221,58 @@ pub fn open() -> Result<(), String> {
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static HashMap<ReplacementKey, File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// A deterministic digest of every active shader replacement (bytes, `.views`,
+/// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
+pub(crate) fn identity() -> [u8; 32] {
+    static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+    *IDENTITY.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        let Some(Ok(files)) = FOLDER.get() else {
+            hash.update(b"no shader replacements");
+            return *hash.finalize().as_bytes();
+        };
+        let mut keys: Vec<&ReplacementKey> = files.keys().collect();
+        keys.sort_unstable_by_key(|k| (k.0.0, k.1));
+        hash.update(&(keys.len() as u64).to_le_bytes());
+        for key in keys {
+            let file = &files[key];
+            hash.update(&key.0.0.to_le_bytes());
+            hash.update(&(key.1.len() as u64).to_le_bytes());
+            hash.update(key.1.as_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
+            hash.update(&[u8::from(file.heap)]);
+            hash.update(&(file.views.len() as u64).to_le_bytes());
+            for v in &file.views {
+                hash.update(&v.slot.to_le_bytes());
+                hash.update(&v.dword.to_le_bytes());
+                hash.update(&[u8::from(v.positions)]);
+            }
+            match &file.interface {
+                Some(iface) => {
+                    hash.update(&[1]);
+                    hash.update(&[u8::from(iface.group_base.is_some())]);
+                    hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+                    hash.update(&[u8::from(iface.strides)]);
+                    hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+                    for (words, cmp) in &iface.samplers {
+                        for w in words {
+                            hash.update(&w.to_le_bytes());
+                        }
+                        hash.update(&[u8::from(*cmp)]);
+                    }
+                }
+                None => {
+                    hash.update(&[0]);
+                }
+            }
+        }
+        *hash.finalize().as_bytes()
+    })
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
@@ -221,7 +296,43 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+/// Replacements that shipped broken and are no longer shipped. A launcher
+/// update only adds and overwrites files, so their `.dxil` can still be in
+/// an installed folder; skipping them by name keeps the translation in use.
+/// Take a name out of this list when a fixed replacement comes back.
+const RETIRED: &[&str] = &[
+    // Issue #16: vertex explosions on palms, plants and ground cover (v0.4.6–v0.4.8).
+    "adc5c689b0552cc2.mesh",
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "b7a81f5b96f4ca93.mesh",
+    // Issue #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
+    // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
+    // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
+    // flicker, and tree model swapping on NVIDIA).
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "43e24028d4a1faef.pixel",
+    "43fc2af1f70920f1.pixel",
+    "456f02b52910aabc.pixel",
+    "2d0cace65bc05bb2.pixel",
+    "e732a8b4bea4c0dd.vertex",
+    "1d7b30217b395cd8.vertex",
+    "23f70fe3863757dc.vertex",
+    "25ebc92075b62822.vertex",
+    "72c739b61097456d.vertex",
+    "f841ad74ec6e7367.mesh",
+    "5bd95fdec765c0d6.mesh",
+    // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
+    "6697dff15287e544.compute",
+];
+
+/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
+fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -233,6 +344,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
+            tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -308,11 +423,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
 /// `<16 lower-case hex digits>.<stage><suffix>`.
-fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
-    name.strip_suffix(suffix)
-        .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
+fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, ShaderKind)> {
+    let (hash, stage) = name.strip_suffix(suffix)?.split_once('.')?;
+    let hash = ReplacementHash::parse(hash)?;
+    STAGES.iter().find(|s| s.0 == stage).map(|s| (hash, s.0, s.1))
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -415,7 +529,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -654,11 +768,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
+        let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
+        if !heap.contains(&hash) {
+            heap.push(hash);
         }
-        HEAP_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
     }
     tracing::info!(
         hash,
@@ -675,6 +789,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// Whether the folder has a usable replacement for program `hash` of `stage`.
+pub fn has(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -810,10 +929,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    if !HEAP_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    ReplacementHash::parse(hash).is_some_and(|hash| HEAP.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash))
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -836,4 +952,31 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReplacementHash, key, retired};
+
+    #[test]
+    fn retired_replacements_match_whole_names_only() {
+        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
+        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
+
+    #[test]
+    fn replacement_hash_preserves_the_filename_format() {
+        let (hash, stage, _) = key("0000caed66eea3b1.compute.dxil", ".dxil").unwrap();
+        assert_eq!(hash, ReplacementHash(0x0000_caed_66ee_a3b1));
+        assert_eq!(hash.to_string(), "0000caed66eea3b1");
+        assert_eq!(stage, "compute");
+        for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
+            assert!(ReplacementHash::parse(invalid).is_none());
+        }
+    }
 }

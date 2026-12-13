@@ -32,31 +32,18 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
-    // The build the command line and `zip-logs` name: the tag the checkout is
-    // at, with -dirty for local changes (`git describe`);
-    // LARP_RELEASE_VERSION for a build whose sources have no git (a release
-    // zip); and nothing, read as "source", otherwise. A rebuild picks up a
-    // new tag: cargo watches .git/HEAD, not the tags.
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-env-changed=LARP_RELEASE_VERSION");
-    let version = std::env::var("LARP_RELEASE_VERSION")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            let out = std::process::Command::new("git")
-                .args(["describe", "--tags", "--always", "--dirty"])
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
-                .output()
-                .ok()?;
-            (out.status.success())
-                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-                .filter(|v| !v.is_empty())
-        });
-    if let Some(version) = version {
-        println!("cargo:rustc-env=LARP_VERSION={version}");
-    }
     replacements();
+    build_id();
+}
+
+/// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
+/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
+/// release script looks for that exact text in the executable it packages,
+/// so it cannot ship an executable left over from an earlier build.
+fn build_id() {
+    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
+    let id = std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -141,6 +128,13 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    // Debug, release and cross-target builds share this output, even with
+    // separate Cargo target directories. Serialize the freshness check and
+    // publication so another build cannot rename the same DXC staging file.
+    let guard = std::fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(repo.join("target").join("shader-replace.lock"))
+        .expect("open shader replacement build lock");
+    guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;

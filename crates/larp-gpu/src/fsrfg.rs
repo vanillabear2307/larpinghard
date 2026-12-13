@@ -292,10 +292,16 @@ struct WaitForPresents {
 /// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
-/// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY=1`).
+/// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY`: `1`/`on` on, `0`/`off` off;
+/// unset: on for AMD hosts so FSR FG presents and paces through AMD's native proxy).
 pub(crate) fn proxy_asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_FSR_FG_PROXY").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => Some(true),
+        Some("0" | "off" | "false") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(larp_shader::emit::host_is_amd)
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept

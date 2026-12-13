@@ -1,307 +1,312 @@
-//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `LARP_ANTILAG2=1`; off
-//! by default): asks the AMD driver (`amdxc64.dll`,
-//! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
-//! the title reads input.
+//! AMD Anti-Lag 2: the Radeon driver holds the title's update thread at the
+//! start of a game tick until the card can take the frame that tick makes,
+//! so the frame's input is read as late as it can be. AMD's counterpart of
+//! Reflex ([`crate::reflex`]), and called at the same places:
 //!
-//! Ported from `eikkapine/jaxe` snapshot `amd` `09023980`, via RedHex
-//! `9ef8e0d3`.
+//! - [`tick`] just before the game tick reads the pads (`reflex::tick_begin`):
+//!   the driver's delay.
+//! - [`end_of_frame`] where the title presents (`reflex::present_begin`),
+//!   after the frame's work is submitted: a frame generation marker.
+//! - [`frame_type`] before each of the layer's frame generation presents
+//!   (`crate::dlssfg`): whether the picture is a generated one.
 //!
-//! The SDK asks for its `Update` immediately before the application reads
-//! the frame's input, which for this title is the start of a game tick on
-//! its update thread (`apps/larp` `hooks::ingame_ticking`, before
-//! `reflex::tick_begin`). The submit thread runs the frame a tick or two
-//! after the update that read the input, so a call there would pace the
-//! wrong frame; the update thread is where Reflex sleeps for the same
-//! reason ([`crate::reflex`]). Outside the game (menus, the loading screen)
-//! no tick runs and the driver is not called: the last mode it was given
-//! stands until the next tick.
-//!
-//! - Off by default: nothing is looked for, loaded or called until the
-//!   option is asked for ([`set`], from the settings at start or from the
-//!   menu while the title runs). The ask reaches the driver at the next
-//!   game tick; turning it off gives the driver `MODE_OFF` at that tick,
-//!   once, and then nothing more (the interface stays, unused).
-//! - Automatically off while frame generation runs (Anti-Lag 2 and
-//!   generated frames both pace the queue): the driver is told off once as
-//!   soon as [`crate::dlssfg`] or Streamline's DLSS-G generates, and on
-//!   again once it stops.
-//! - A silent no-op, logged once, when the AMD driver extension is
-//!   unavailable: a card of another make (`amdxc64.dll` not loaded) or a
-//!   driver that does not export `AmdExtD3DCreateInterface`/refuses the
-//!   interface. The tick path then costs one atomically-loaded flag.
-//!
-//! Windows only; on other targets the module is empty (the caller is the
-//! Windows-only title hook in `apps/larp`).
-
-#![cfg(windows)]
+//! The interface is the driver's own (`amdxc64.dll`'s
+//! `AmdExtD3DCreateInterface`, `IAmdExtAntiLagApi`), as AMD's Anti-Lag 2 SDK
+//! (`ffx_antilag2_dx12.h`, MIT, GPUOpen-LibrariesAndSDKs/AntiLag2-SDK) uses
+//! it; the structures and numbers below are that header's. Only on an AMD
+//! host, and asked for by the `anti_lag` option (`LARP_ANTI_LAG`, default
+//! on): what is asked is given to the driver at the next tick.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use windows::core::{GUID, HRESULT, Interface};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use windows::core::{GUID, HRESULT, Interface, s};
 
-/// `IAmdExtAntiLagApi` (`44085fbe-e839-40c5-bf38-0ebc5ab4d0a6`).
+/// `IAmdExtAntiLagApi`'s IID.
 const IID_ANTI_LAG: GUID = GUID::from_u128(0x44085fbe_e839_40c5_bf38_0ebc5ab4d0a6);
 
-/// SDK `APIData_v1`: 32 bytes.
+/// `APIData_v1`: the mode (1 on, 2 off) and a frame rate limit (0 none).
 #[repr(C)]
 struct ApiDataV1 {
     size: u32,
     version: u32,
-    /// [`MODE_ON`] or [`MODE_OFF`].
     mode: u32,
     control: *const u8,
     control_len: u32,
     max_fps: u32,
 }
-const _: () = assert!(std::mem::size_of::<ApiDataV1>() == 32);
 
-/// The SDK's modes (`ffx_antilag2_dx12.h`: 0 quiet, 1 on, 2 off).
-const MODE_ON: u32 = 1;
-const MODE_OFF: u32 = 2;
-
-impl ApiDataV1 {
-    fn mode(mode: u32) -> ApiDataV1 {
-        ApiDataV1 { size: 32, version: 1, mode, control: std::ptr::null(), control_len: 0, max_fps: 0 }
-    }
+/// `APIData_v2`: the frame generation markers.
+#[repr(C)]
+struct ApiDataV2 {
+    size: u32,
+    version: u32,
+    flags: u32,
+    frame: u64,
+    reserved: [u64; 19],
 }
 
-/// `IUnknown` + `Update`.
+const _: () = assert!(size_of::<ApiDataV1>() == 32 && size_of::<ApiDataV2>() == 176);
+
+/// `APIData_v2::Flags` bits.
+const SIGNAL_FG_FRAME_TYPE: u32 = 1 << 2;
+const IS_INTERPOLATED_FRAME: u32 = 1 << 3;
+const SIGNAL_END_OF_FRAME: u32 = 1 << 5;
+
+/// The interface's vtable: IUnknown's three, then `UpdateAntiLagState`.
 #[repr(C)]
 struct Vtbl {
-    _query: usize,
-    _add_ref: usize,
-    release: unsafe extern "system" fn(this: *mut c_void) -> u32,
-    update: unsafe extern "system" fn(this: *mut c_void, data: *mut c_void) -> HRESULT,
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    update: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
 }
 
+/// The driver's interface (kept for the process: the host device is too).
 struct Api(*mut c_void);
-// SAFETY: driver interface is invoked serially at tick_start(), matching SDK rules.
+// SAFETY: a driver COM object the SDK calls from the update, render and
+// present threads alike.
 unsafe impl Send for Api {}
-// SAFETY: shared through the OnceLock; every call on it (`update`) is made
-// with GIVING held, so no two overlap.
 unsafe impl Sync for Api {}
 
 impl Api {
-    /// The SDK's `Update`: the mode (and no frame cap), once per frame.
-    fn update(&self, mode: u32) -> HRESULT {
-        let mut data = ApiDataV1::mode(mode);
-        // SAFETY: live interface returned by AmdExtD3DCreateInterface; first word is its vtable;
-        // `data` lives through the call.
+    fn update(&self, data: *mut c_void) -> HRESULT {
+        // SAFETY: a live IAmdExtAntiLagApi and a structure of the version it
+        // names, or null (the delay).
         unsafe {
             let vtbl = *(self.0 as *const *const Vtbl);
-            ((*vtbl).update)(self.0, (&raw mut data).cast())
+            ((*vtbl).update)(self.0, data)
         }
     }
 }
 
-impl Drop for Api {
-    fn drop(&mut self) {
-        // SAFETY: `Api` owns the one reference AmdExtD3DCreateInterface handed
-        // out; releasing it once here frees an interface `create()` refused.
-        unsafe {
-            let vtbl = *(self.0 as *const *const Vtbl);
-            ((*vtbl).release)(self.0);
-        }
-    }
-}
-
-/// What the layer's settings ask for: off until they give a value (the
-/// file, `LARP_ANTILAG2`, or the F10 menu, through `larp_hle::settings`).
-static WANTED: AtomicBool = AtomicBool::new(false);
-/// The mode last given to the driver ([`MODE_ON`] or [`MODE_OFF`]),
-/// [`NONE`] before the first tick that gave one.
-static GIVEN: AtomicU32 = AtomicU32::new(NONE);
-/// The ask the driver was last given [`GIVEN`] for: whether the layer was
-/// asked for Anti-Lag 2 at that call, which tells a change of the option
-/// from one of frame generation in the log.
-static ASKED: AtomicBool = AtomicBool::new(false);
-/// Frames the driver paced with Anti-Lag 2 on (ticks given [`MODE_ON`]), for the F9 panel.
-static PACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How Anti-Lag 2 stands while it is asked for, for the F9 panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    /// The driver runs it.
-    On,
-    /// Off while frame generation paces the queue.
-    Paused,
-    /// The driver gave no Anti-Lag 2 interface (the log says why).
-    Unavailable,
-    /// Not running yet, with no frame generation (no game tick since it was asked for).
-    Waiting,
-}
-
-/// How Anti-Lag 2 stands, for the F9 panel: `None` while it is not asked for; else its
-/// [`State`] and the frames it paced. Paused only when frame generation took it off: a
-/// driver without the interface or no tick yet is not frame generation's doing (issue 615).
-pub fn status() -> Option<(State, u64)> {
-    if !WANTED.load(Relaxed) {
-        return None;
-    }
-    // Frame generation from the first frame on never lets the driver hear MODE_ON: it is
-    // paused all the same (seen with XeSS 2x on 8 December), so ask frame generation first.
-    let state = match (API.get(), GIVEN.load(Relaxed)) {
-        (Some(Err(_)), _) => State::Unavailable,
-        (_, MODE_ON) => State::On,
-        _ if fg_enabled() => State::Paused,
-        _ => State::Waiting,
-    };
-    Some((state, PACED.load(Relaxed)))
-}
-const NONE: u32 = u32::MAX;
-/// Serializes the driver's calls (the SDK's are not to overlap).
-static GIVING: Mutex<()> = Mutex::new(());
-
-/// Asks for Anti-Lag 2 (`on`) or for it off, from any thread at any time:
-/// the settings do this at start and the menu while the title runs. The
-/// driver hears it at the next game tick; while off, nothing is loaded.
-pub fn set(on: bool) {
-    WANTED.store(on, Relaxed);
-}
-
-pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
-    wanted && !fg_enabled
-}
-
-fn wanted() -> bool {
-    WANTED.load(Relaxed)
-}
-
-/// Whether frames are being generated: the same condition `crate::dlssfg`
-/// takes its generation gate by, so Anti-Lag yields exactly while a
-/// generated frame is pacing the queue.
-///
-/// - larp's own NGX/FSR path: a count was taken at a present
-///   (`generated_each() != 0`);
-/// - Streamline's DLSS-G: it owns the frame generation and a count is asked
-///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
-///   generates at each present without a count of ours.
-fn fg_enabled() -> bool {
-    crate::dlssfg::generated_each() != 0 || crate::xefg::presents()
-}
-
-/// The driver's interface, or why there is none; looked for at the first
-/// tick that asks for it, and never while the option is off.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
+/// Asked for (0 off, 1 on), given to the driver (`NONE` before the first),
+/// and whether the driver took it.
+static WANTED: AtomicU8 = AtomicU8::new(1);
+static GIVEN: AtomicU8 = AtomicU8::new(NONE);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+const NONE: u8 = u8::MAX;
 
-/// The driver's interface: `make` allows the first call to create it.
-fn api(make: bool) -> Option<&'static Api> {
-    let loaded = if make {
-        API.get_or_init(|| {
-            let made = crate::host::host()
-                .map(|h| h.device.clone())
-                .ok_or_else(|| "no host device".to_owned())
-                .and_then(|device| create(&device));
-            match &made {
-                Ok(_) => tracing::info!("Anti-Lag 2 active"),
-                Err(why) => tracing::info!("Anti-Lag 2 requested but unavailable: {why}"),
-            }
-            made
-        })
-    } else {
-        API.get()?
-    };
-    loaded.as_ref().ok()
+static DELAYS: AtomicU64 = AtomicU64::new(0);
+static DELAYED_US: AtomicU64 = AtomicU64::new(0);
+static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Asks for Anti-Lag 2 on or off, from any thread at any time.
+pub fn set(on: bool) {
+    WANTED.store(u8::from(on), Relaxed);
 }
 
-fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result<Api, String> {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows::core::s;
-    type Create = unsafe extern "system" fn(
-        outer: *mut c_void,
-        riid: *const GUID,
-        out: *mut *mut c_void,
-    ) -> HRESULT;
-    // SAFETY: queries already-loaded AMD D3D12 user-mode driver DLL.
-    let module = unsafe { GetModuleHandleA(s!("amdxc64.dll")) }
-        .map_err(|_| "amdxc64.dll not loaded".to_owned())?;
-    // SAFETY: resolves documented AMD extension factory export.
-    let proc = unsafe { GetProcAddress(module, s!("AmdExtD3DCreateInterface")) }
-        .ok_or_else(|| "driver does not export AmdExtD3DCreateInterface".to_owned())?;
-    // SAFETY: matches AMD Anti-Lag 2 SDK factory signature.
-    let create_fn: Create = unsafe { std::mem::transmute(proc) };
-    let mut out = std::ptr::null_mut();
-    // SAFETY: host D3D12 device passed as outer IUnknown; out is local stack storage.
-    let hr = unsafe { create_fn(device.as_raw(), &IID_ANTI_LAG, &mut out) };
-    if hr.is_err() || out.is_null() {
-        return Err(format!("driver returned no IAmdExtAntiLagApi ({hr:?})"));
+/// For the settings menu: how it stands now.
+pub fn status() -> String {
+    let wanted = WANTED.load(Relaxed);
+    if wanted == 0 {
+        return String::new();
     }
-    let api = Api(out);
-    let hr = api.update(MODE_ON);
+    if !larp_shader::emit::host_is_amd() {
+        return "AMD Radeon cards only.".to_owned();
+    }
+    if crate::xefg::on() {
+        return "Paused while XeSS frame generation uses Intel XeLL.".to_owned();
+    }
+    if crate::dlssfg::running().is_some() && !with_fg() {
+        return "Paused while frame generation runs.".to_owned();
+    }
+    if GIVEN.load(Relaxed) != wanted {
+        return "Given to the driver at the title's next frame.".to_owned();
+    }
+    match API.get() {
+        Some(Err(why)) => format!("Not there: {why}."),
+        _ if !ACTIVE.load(Relaxed) => "The driver refused it.".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn load() -> Result<Api, String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    // SAFETY: a module the D3D12 runtime has loaded for an AMD device.
+    let module: HMODULE = unsafe { GetModuleHandleA(s!("amdxc64.dll")) }
+        .map_err(|_| "amdxc64.dll is not loaded (not AMD's driver)".to_owned())?;
+    // SAFETY: the driver's export, with the SDK's signature.
+    let create = unsafe { GetProcAddress(module, s!("AmdExtD3DCreateInterface")) }
+        .ok_or("the driver has no AmdExtD3DCreateInterface (update the AMD driver)")?;
+    type Create = unsafe extern "C" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    // SAFETY: as the SDK declares it.
+    let create: Create = unsafe { std::mem::transmute(create) };
+    let mut api: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host device as the outer object, our out pointer.
+    let hr = unsafe { create(host.device.as_raw(), &IID_ANTI_LAG, &mut api) };
+    if hr.is_err() || api.is_null() {
+        return Err(format!("the driver has no Anti-Lag 2 ({hr:?}; Adrenalin 24.x or newer has it)"));
+    }
+    let api = Api(api);
+    // Off to begin with, as the SDK's Initialize does.
+    let hr = api.update(&mut v1(false) as *mut ApiDataV1 as *mut c_void);
     if hr.is_err() {
-        return Err(format!("driver refused Anti-Lag 2 initialization ({hr:?})"));
+        // SAFETY: the reference the driver gave us.
+        unsafe {
+            let vtbl = *(api.0 as *const *const Vtbl);
+            ((*vtbl).release)(api.0);
+        }
+        return Err(format!("the driver refused Anti-Lag 2 ({hr:?})"));
     }
     Ok(api)
 }
 
-/// One game tick's start, on the title's update thread, before the tick
-/// reads the pad: on while no frame is generated, told off once when
-/// generation starts. The mode is given at every tick, as the SDK asks.
-///
-/// Outside the game there is no tick, so the driver is not called there;
-/// the last mode it was given stands. Turning the option off (the menu) is
-/// given at the next tick, once, and then nothing.
-pub fn tick_start() {
-    let wanted = wanted();
-    // Off, and the driver is not on (never told, or already told off):
-    // nothing to load or take back. This is all a tick costs without the
-    // option, before and after it was ever on.
-    if !wanted && GIVEN.load(Relaxed) != MODE_ON {
-        return;
+fn v1(on: bool) -> ApiDataV1 {
+    ApiDataV1 {
+        size: size_of::<ApiDataV1>() as u32,
+        version: 1,
+        mode: if on { 1 } else { 2 },
+        control: std::ptr::null(),
+        control_len: 0,
+        max_fps: 0,
     }
-    let run = should_run(wanted, fg_enabled());
-    let mode = if run { MODE_ON } else { MODE_OFF };
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    let given = GIVEN.load(Relaxed);
-    // Off, and the driver already knows (or was never told): nothing more
-    // to say.
-    if !run && given != MODE_ON {
-        return;
+}
+
+/// The interface while Anti-Lag 2 is on; a change of what is asked for is
+/// given to the driver first.
+fn api() -> Option<&'static Api> {
+    let wanted = wanted_now();
+    if GIVEN.load(Relaxed) != wanted {
+        give(wanted);
     }
-    // Only a tick that runs Anti-Lag 2 may create the interface: frame
-    // generation starting or the option going off uses the one there is.
-    let fresh = run && API.get().is_none();
-    let Some(api) = api(run) else {
-        return;
-    };
-    // An interface made at this tick was given MODE_ON by `create`: that was
-    // this tick's Update, and a second would count as another frame.
-    let hr = if fresh { HRESULT(0) } else { api.update(mode) };
-    if hr.is_err() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));
-    } else if given != NONE && run != (given == MODE_ON) {
-        if wanted != ASKED.load(Relaxed) {
-            tracing::info!(on = run, "Anti-Lag 2 {}", if run { "on" } else { "off" });
-        } else {
-            tracing::info!(on = run, "Anti-Lag 2: frame generation {}", if run { "stopped, on again" } else { "started, off" });
+    if !ACTIVE.load(Relaxed) {
+        return None;
+    }
+    API.get()?.as_ref().ok()
+}
+
+/// What is asked for, but off while XeSS frame generation runs Intel's XeLL
+/// pacer (two limiters on one frame; Reflex pauses there too).
+fn wanted_now() -> u8 {
+    let wanted = WANTED.load(Relaxed);
+    if wanted != 0 && crate::xefg::on() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("Anti-Lag 2: paused while XeSS frame generation uses Intel XeLL");
         }
+        return 0;
     }
-    if hr.is_ok() && run {
-        PACED.fetch_add(1, Relaxed);
+    // And while the layer's own frame generation runs: with it, the driver's
+    // delay held every frame about 200 ms (5 fps) on RX 9070 cards
+    // (LARP_ANTILAG_WITH_FG=1 keeps both, for testing).
+    if wanted != 0 && crate::dlssfg::running().is_some() && !with_fg() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("Anti-Lag 2: paused while frame generation runs");
+        }
+        return 0;
     }
-    ASKED.store(wanted, Relaxed);
-    GIVEN.store(mode, Relaxed);
+    wanted
+}
+
+fn with_fg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_ANTILAG_WITH_FG").is_some_and(|v| v == "1"))
+}
+
+#[cold]
+fn give(wanted: u8) {
+    static GIVING: Mutex<()> = Mutex::new(());
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if GIVEN.load(Relaxed) == wanted {
+        return;
+    }
+    let on = wanted != 0;
+    // Never looked for on another vendor's card, nor while it stays off.
+    let api = if on && larp_shader::emit::host_is_amd() { Some(API.get_or_init(load)) } else { API.get() };
+    let active = match api {
+        None => false,
+        Some(Err(why)) => {
+            if on {
+                tracing::info!("Anti-Lag 2: not available: {why}");
+            }
+            false
+        }
+        Some(Ok(api)) => {
+            let hr = api.update(&mut v1(on) as *mut ApiDataV1 as *mut c_void);
+            if hr.is_err() {
+                tracing::warn!(?hr, "Anti-Lag 2: the driver refused the mode");
+                false
+            } else {
+                tracing::info!(on, "Anti-Lag 2: {}", if on { "on; the update thread waits before each game tick for as long as the driver says" } else { "off" });
+                on
+            }
+        }
+    };
+    ACTIVE.store(active, Relaxed);
+    GIVEN.store(wanted, Relaxed);
+}
+
+/// The title's update thread is about to run a game tick (and read the
+/// pads): the driver's delay.
+pub(crate) fn tick() {
+    let Some(api) = api() else { return };
+    let _zone = larp_tracy::zone!("Anti-Lag 2: the driver's delay before the game tick");
+    let before = std::time::Instant::now();
+    let hr = api.update(std::ptr::null_mut());
+    // S_OK and S_FALSE are both fine (the SDK's Update).
+    if hr.is_err() {
+        REFUSED.fetch_add(1, Relaxed);
+    }
+    let waited = before.elapsed().as_micros() as u64;
+    DELAYS.fetch_add(1, Relaxed);
+    DELAYED_US.fetch_add(waited, Relaxed);
+    LONGEST_US.fetch_max(waited, Relaxed);
+}
+
+fn mark(flags: u32) {
+    let Some(api) = api() else { return };
+    let mut data = ApiDataV2 { size: size_of::<ApiDataV2>() as u32, version: 2, flags, frame: 0, reserved: [0; 19] };
+    if api.update(&mut data as *mut ApiDataV2 as *mut c_void).is_err() {
+        REFUSED.fetch_add(1, Relaxed);
+    }
+}
+
+/// The title presents: its frame's work has been submitted (the SDK's
+/// `MarkEndOfFrameRendering`; needed with frame generation, harmless without).
+pub(crate) fn end_of_frame() {
+    mark(SIGNAL_END_OF_FRAME);
+}
+
+/// Just before one of frame generation's presents: whether its picture is a
+/// generated one (the SDK's `SetFrameGenFrameType`).
+pub(crate) fn frame_type(generated: bool) {
+    mark(SIGNAL_FG_FRAME_TYPE | if generated { IS_INTERPOLATED_FRAME } else { 0 });
+}
+
+/// The log's line of what was counted since the last, while it is on.
+pub(crate) fn line() {
+    if !ACTIVE.load(Relaxed) {
+        return;
+    }
+    let delays = DELAYS.swap(0, Relaxed);
+    tracing::debug!(
+        "Anti-Lag 2 since the last line: {} delays before a game tick, {:.1} ms on average, the longest {:.1} ms; calls refused {}",
+        delays,
+        DELAYED_US.swap(0, Relaxed) as f64 / 1e3 / delays.max(1) as f64,
+        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
+        REFUSED.swap(0, Relaxed),
+    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{set, should_run, wanted};
+    use super::*;
 
     #[test]
-    fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
-        // Off until the settings ask; asking loads nothing.
-        assert!(!wanted());
-        set(true);
-        assert!(wanted());
-        set(false);
-        assert!(!wanted());
-
-        assert!(!should_run(false, false));
-        assert!(!should_run(false, true));
-        assert!(should_run(true, false));
-        assert!(!should_run(true, true));
+    fn flags_are_the_sdk_bitfields() {
+        // unused0, unused1, signalFgFrameType, isInterpolatedFrame,
+        // signalGetUserInputIdx, signalEndOfFrameIdx: bits 0..5.
+        assert_eq!(SIGNAL_FG_FRAME_TYPE, 4);
+        assert_eq!(IS_INTERPOLATED_FRAME, 8);
+        assert_eq!(SIGNAL_END_OF_FRAME, 32);
+        assert_eq!(std::mem::offset_of!(ApiDataV2, frame), 16);
+        assert_eq!(std::mem::offset_of!(ApiDataV1, control), 16);
     }
 }

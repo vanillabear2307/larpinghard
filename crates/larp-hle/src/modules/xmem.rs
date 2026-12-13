@@ -58,66 +58,6 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
-/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
-/// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
-/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
-static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
-
-/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
-/// 4 GiB before the host D3D12 device is created. Released automatically if a
-/// 32-bit `XMemVirtualAlloc` needs the space.
-pub fn reserve_low4g_cushion() {
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
-        return;
-    }
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: std::ptr::null_mut(),
-        HighestEndingAddress: u32::MAX as usize as *mut c_void,
-        Alignment: 0,
-    };
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256] {
-        // SAFETY: reserves virtual address space only (no commit).
-        let at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                mb * MIB,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-                &mut parameter,
-                1,
-            )
-        };
-        if !at.is_null() {
-            *slot = Some(at as usize);
-            tracing::info!(
-                at = format_args!("{at:p}"),
-                size_mb = mb,
-                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
-            );
-            return;
-        }
-    }
-}
-
-fn release_low4g_cushion() -> bool {
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = slot.take() else {
-        return false;
-    };
-    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
-    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
-    tracing::info!(
-        at = format_args!("{at:#x}"),
-        "xmem: released low-4GiB cushion for 32-bit title allocation"
-    );
-    true
-}
-
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -196,7 +136,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
+    let at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -211,38 +151,7 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
-        at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
-                size,
-                kind,
-                protect,
-                &mut parameter,
-                1,
-            )
-        };
-    }
-    if at.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            base = format_args!("{base:p}"),
-            size,
-            size_mb = size / MIB,
-            asked_kind = format_args!("{asked_kind:#x}"),
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            lowest = format_args!("{lowest:#x}"),
-            highest = format_args!("{highest:#x}"),
-            %error,
-            "XMemVirtualAlloc: failed"
-        );
-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
-            log_low4g_map();
-        }
-    } else if base.is_null() {
+    if base.is_null() {
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -263,52 +172,6 @@ pub extern "system" fn XMemVirtualAlloc(
         physical().reservations.insert(at as usize, size);
     }
     at
-}
-
-/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
-/// when a 32-bit `XMemVirtualAlloc` fails.
-fn log_low4g_map() {
-    use windows_sys::Win32::System::Memory::MEM_FREE;
-    let mut addr: usize = 0;
-    let limit: usize = 1usize << 32;
-    let mut max_free: usize = 0;
-    let mut total_free: usize = 0;
-    let mut busy = Vec::new();
-    while addr < limit {
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: querying our own process.
-        let got = unsafe {
-            VirtualQueryEx(
-                GetCurrentProcess(),
-                addr as *const c_void,
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if got == 0 || info.RegionSize == 0 {
-            break;
-        }
-        let end = addr.saturating_add(info.RegionSize).min(limit);
-        let span = end.saturating_sub(addr);
-        if info.State == MEM_FREE {
-            max_free = max_free.max(span);
-            total_free += span;
-        } else if span >= 32 * MIB {
-            busy.push(format!(
-                "{addr:#x}..{end:#x} ({} MiB, state={:#x}, type={:#x})",
-                span / MIB,
-                info.State,
-                info.Type
-            ));
-        }
-        addr = end;
-    }
-    tracing::warn!(
-        max_free_mb = max_free / MIB,
-        total_free_mb = total_free / MIB,
-        large_regions = ?busy,
-        "XMemVirtualAlloc: low 4 GiB address space map"
-    );
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -672,6 +535,16 @@ impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
         self.0.get(&base) == Some(&len)
+    }
+
+    /// Whether a placeholder is known to start at `at`.
+    fn starts(&self, at: usize) -> bool {
+        self.0.contains_key(&at)
+    }
+
+    /// Whether a placeholder is known to end at `at`.
+    fn ends(&self, at: usize) -> bool {
+        self.0.range(..at).next_back().is_some_and(|(&start, &len)| start + len == at)
     }
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
@@ -1203,11 +1076,29 @@ fn lift(physical: &mut Physical, at: usize) {
 /// placeholders that hold them, which makes the range's ends placeholder
 /// ends, and those between are joined. Whether it is one now. None of that
 /// asks the server anything under Wine.
+///
+/// An end of the range known to be a placeholder's end already is not split
+/// out first. A view lifted to be joined leaves a placeholder of exactly its
+/// range ([`lift`]), so a page that joins the view before it finds the
+/// range's start known: at one frame reset the title mapped 28,700 pages one
+/// by one, each joining the view before it, and each join split a first page
+/// out that the joining put back. If the join fails without a split the
+/// belief was wrong, and the range is joined with both, as it was before.
 fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
     if physical.placeholders.exact(base, len) {
         return true;
     }
-    for edge in [base, base + len - PAGE] {
+    let known = [physical.placeholders.starts(base), physical.placeholders.ends(base + len)];
+    join_split(physical, base, len, known) || (known != [false; 2] && join_split(physical, base, len, [false; 2]))
+}
+
+/// [`join`] with the range's first and last page split out, but for the
+/// ends `spared` (the start, the end).
+fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2]) -> bool {
+    for (edge, spared) in [base, base + len - PAGE].into_iter().zip(spared) {
+        if spared {
+            continue;
+        }
         // SAFETY: splits a placeholder around one page (failing harmlessly
         // when the page is the whole placeholder); acts only on
         // placeholders.
@@ -1588,5 +1479,148 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+
+    /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
+    /// its start), with the placeholders `known` (start and length in
+    /// pages) believed, and a view mapped in place of the placeholder that
+    /// starts at page `view`: its base and the beliefs.
+    fn placeholders_cut(cuts: &[usize], known: &[(usize, usize)], view: Option<usize>) -> (usize, Physical) {
+        // SAFETY: reserves a placeholder of our own.
+        let base = unsafe {
+            VirtualAlloc2(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let mut from = 0;
+        for &cut in cuts {
+            // SAFETY: splits `[from, cut)` out of the placeholder that is the reservation's rest.
+            let split = unsafe {
+                VirtualFree((base + from * PAGE) as *mut c_void, (cut - from) * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+            };
+            assert_ne!(split, 0);
+            if view == Some(from) {
+                let len = (cut - from) * PAGE;
+                // SAFETY: a section of our own, mapped in place of the
+                // placeholder just split out; the view keeps the section.
+                let mapped = unsafe {
+                    let section =
+                        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, len as u32, std::ptr::null());
+                    assert!(!section.is_null());
+                    let mapped = MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        (base + from * PAGE) as *const c_void,
+                        0,
+                        len,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    CloseHandle(section);
+                    mapped
+                };
+                assert_eq!(mapped.Value as usize, base + from * PAGE);
+            }
+            from = cut;
+        }
+        let mut physical = Physical::default();
+        for &(at, len) in known {
+            physical.placeholders.0.insert(base + at * PAGE, len * PAGE);
+        }
+        (base, physical)
+    }
+    const PAGES: usize = 16;
+
+    /// The placeholders (and a view in place of one) the system has over the
+    /// reservation at `base` (start and length in pages), which are then
+    /// released.
+    fn placeholders_there(base: usize) -> Vec<(usize, usize)> {
+        let (mut there, mut at) = (Vec::new(), base);
+        while at < base + PAGES * PAGE {
+            // SAFETY: a plain query of our own reservation.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            assert_eq!(info.AllocationBase as usize, at, "a placeholder starts where the one before ends");
+            there.push(((at - base) / PAGE, info.RegionSize / PAGE));
+            // SAFETY: releases a placeholder of our own, or takes our view away.
+            let released = unsafe {
+                if info.Type == windows_sys::Win32::System::Memory::MEM_MAPPED {
+                    UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, 0)
+                } else {
+                    VirtualFree(at as *mut c_void, 0, MEM_RELEASE)
+                }
+            };
+            assert_ne!(released, 0);
+            at += info.RegionSize;
+        }
+        there
+    }
+
+    /// `join` leaves what it left when it split both ends out every time
+    /// (`join_split` with nothing spared, which is the body it had): the same
+    /// answer, the same placeholders in the system and the same beliefs,
+    /// whether the ends are known, unknown or wrongly believed, and where
+    /// the range cannot be joined (it lies over a mapped view).
+    #[test]
+    fn a_join_that_spares_known_ends_leaves_what_both_splits_left() {
+        type Case = (&'static str, &'static [usize], &'static [(usize, usize)], (usize, usize), Option<usize>);
+        let cases: [Case; 10] = [
+            ("a page joins the view lifted before it", &[2, 6], &[(2, 4)], (2, 5), None),
+            ("a page joins the view lifted after it", &[7, 11], &[(7, 4)], (6, 5), None),
+            ("a page between two views lifted", &[2, 6, 7, 10], &[(2, 4), (7, 3)], (2, 8), None),
+            ("nothing known", &[], &[], (3, 5), None),
+            ("pages taken away one by one", &[4, 5, 6, 7, 8], &[(4, 1), (5, 1), (6, 1), (7, 1)], (4, 4), None),
+            ("a start wrongly believed", &[], &[(3, 2)], (3, 5), None),
+            ("an end wrongly believed", &[2], &[(2, 6)], (2, 5), None),
+            ("both ends wrongly believed", &[], &[(3, 2), (6, 2)], (3, 5), None),
+            ("a view after the view lifted", &[2, 6, 8], &[(2, 4)], (2, 5), Some(6)),
+            ("a view in a range with nothing known", &[4, 6], &[], (3, 5), Some(4)),
+        ];
+        for (what, cuts, known, (at, len), view) in cases {
+            let after = |spare: bool| {
+                let (base, mut physical) = placeholders_cut(cuts, known, view);
+                let joined = if spare {
+                    join(&mut physical, base + at * PAGE, len * PAGE)
+                } else {
+                    join_split(&mut physical, base + at * PAGE, len * PAGE, [false; 2])
+                };
+                let believed: Vec<(usize, usize)> =
+                    physical.placeholders.0.iter().map(|(&start, &len)| ((start - base) / PAGE, len / PAGE)).collect();
+                (joined, placeholders_there(base), believed)
+            };
+            let (spared, both) = (after(true), after(false));
+            assert_eq!(spared, both, "{what}");
+            assert_eq!(spared.0, view.is_none(), "{what}");
+            // Joined: one placeholder of exactly the range, and known to be.
+            assert_eq!(spared.1.contains(&(at, len)), spared.0, "{what}: the system's, {:?}", spared.1);
+            assert_eq!(spared.2.contains(&(at, len)), spared.0, "{what}: believed, {:?}", spared.2);
+        }
+    }
+
+    /// What `Placeholders::starts` and `ends` say of the placeholders known.
+    #[test]
+    fn placeholders_known_to_start_and_end() {
+        let mut known = Placeholders::default();
+        known.one(4 * PAGE, 2 * PAGE);
+        assert!(known.starts(4 * PAGE) && known.ends(6 * PAGE));
+        assert!(!known.starts(5 * PAGE) && !known.starts(6 * PAGE));
+        assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
+        known.one(6 * PAGE, PAGE);
+        assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
     }
 }

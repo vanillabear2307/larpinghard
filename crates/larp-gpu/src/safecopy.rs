@@ -445,7 +445,8 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         let taken = if shown {
             how::VIEWS
         } else {
-            // Known readable, asked while the mapping holds still.
+            // Known readable (0 = read-only by us, 4 = committed non-absent title view
+            // memory open for writing; guaranteed never a thread stack guard page).
             let why = crate::watch::read_only_why(src as usize, len);
             if why != 0 && why != 4 {
                 not_in_place(2 + usize::from(why), len);
@@ -454,6 +455,10 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             }
             how::GUARDS
         };
+        // SAFETY: `dst` is the caller's mapped writable memory of `len`
+        // bytes; the source's pages are committed title view memory (never a stack
+        // guard page), stay mapped while `_held` is held, and any unexpected page
+        // fault is caught by the VEH backstop.
         let done = crate::vmcalls::timed(
             || unsafe { read_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,

@@ -177,7 +177,7 @@ fn library_path() -> Result<String, String> {
     if let Some(folder) = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
         return Ok(format!(r"{}\{LIBRARY}", folder.trim_end_matches(['\\', '/'])));
     }
-    let program = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let program = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     [program.as_ref().map(|p| p.join("xess")), program]
         .into_iter()
         .flatten()
@@ -385,10 +385,15 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
     if ffx_flags & FFX_DEPTH_INVERTED != 0 {
         flags |= INVERTED_DEPTH;
     }
-    if exposure_texture && ffx_flags & FFX_AUTO_EXPOSURE == 0 {
-        flags |= EXPOSURE_SCALE_TEXTURE;
-    } else {
+    let auto_exposure = match std::env::var("LARP_UPSCALER_AUTO_EXPOSURE").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => !(exposure_texture && ffx_flags & FFX_AUTO_EXPOSURE == 0),
+    };
+    if auto_exposure {
         flags |= ENABLE_AUTOEXPOSURE;
+    } else if exposure_texture {
+        flags |= EXPOSURE_SCALE_TEXTURE;
     }
     flags
 }
@@ -401,13 +406,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         // SAFETY: a field of the title's description.
         unsafe { desc.add(offset).cast::<u32>().read_unaligned() }
     };
-    let mut flags = read(0x10);
-    if std::env::var("LARP_UPSCALER_AUTO_EXPOSURE").is_ok_and(|v| {
-        let t = v.trim();
-        t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false")
-    }) {
-        flags &= !FFX_AUTO_EXPOSURE;
-    }
+    let flags = read(0x10);
     let max_render = [read(0x14), read(0x18)];
     let output = [read(0x1C), read(0x20)];
     let ratio = (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);

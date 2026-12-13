@@ -107,6 +107,56 @@ const GLYPHS: [&str; 95] = [
 pub(crate) const WIDTH: usize = 5;
 pub(crate) const HEIGHT: usize = 9;
 
+/// Smoothed glyph height in unscaled overlay pixels (`2 * HEIGHT`).
+pub(crate) const GLYPH_H: usize = 2 * HEIGHT;
+/// Smoothed ASCII glyph width (`2 * WIDTH`).
+pub(crate) const NARROW_W: usize = 2 * WIDTH;
+/// Wide (CJK / fullwidth) glyph width inside two 12px cells (`24px` total, `22px` glyph + `1px` side margin).
+pub(crate) const WIDE_W: usize = 22;
+
+/// Number of overlay grid columns occupied by `c`: 2 for CJK / fullwidth
+/// characters, 1 for ASCII and other narrow characters.
+pub(crate) fn char_columns(c: char) -> usize {
+    let u = c as u32;
+    let wide = matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    );
+    if wide { 2 } else { 1 }
+}
+
+/// Display width of `text` in overlay grid columns.
+pub(crate) fn display_width(text: &str) -> usize {
+    text.chars().map(char_columns).sum()
+}
+
+/// Rasterized grayscale coverage (`0..=255`) for one glyph.
+pub(crate) struct Glyph {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) alpha: Vec<u8>,
+}
+
+impl Glyph {
+    #[inline]
+    pub(crate) fn at(&self, x: usize, y: usize) -> u8 {
+        self.alpha[y * self.width + x]
+    }
+}
+
 /// The glyph of `c` as rows of bits (bit 4 the left column), a box for
 /// what the font does not have.
 fn rows(c: char) -> [u8; HEIGHT] {
@@ -129,14 +179,14 @@ fn rows(c: char) -> [u8; HEIGHT] {
 
 /// The glyph of `c` smoothed to twice its size: `2 * HEIGHT` rows of
 /// `2 * WIDTH` pixels, true where set.
-pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
+fn ascii_glyph(c: char) -> [[bool; NARROW_W]; GLYPH_H] {
     let rows = rows(c);
     let at = |x: isize, y: isize| {
         (0..WIDTH as isize).contains(&x)
             && (0..HEIGHT as isize).contains(&y)
             && rows[y as usize] >> (WIDTH as isize - 1 - x) & 1 != 0
     };
-    let mut out = [[false; 2 * WIDTH]; 2 * HEIGHT];
+    let mut out = [[false; NARROW_W]; GLYPH_H];
     for y in 0..HEIGHT as isize {
         for x in 0..WIDTH as isize {
             // Scale2x: each pixel becomes four, a corner taking the colour
@@ -174,253 +224,189 @@ pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     out
 }
 
-/// Rasterises a non-ASCII Unicode character into a `width_px` x `height_px`
-/// greyscale coverage mask (0..=255) using Windows GDI, cached per character
-/// and size. Returns `None` on non-Windows targets or if GDI setup fails.
-pub(super) fn rasterize_unicode(
-    c: char,
-    width_px: u32,
-    height_px: u32,
-    traditional_cjk: bool,
-) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
+fn box_glyph() -> Glyph {
+    let grid = ascii_glyph('\0');
+    let mut alpha = Vec::with_capacity(NARROW_W * GLYPH_H);
+    for row in grid {
+        for on in row {
+            alpha.push(if on { 255 } else { 0 });
+        }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (c, width_px, height_px, traditional_cjk);
-        None
+    Glyph {
+        width: NARROW_W,
+        height: GLYPH_H,
+        alpha,
     }
 }
 
 #[cfg(windows)]
-mod windows_gdi {
-    use std::collections::HashMap;
-    use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+fn rasterize_gdi(c: char) -> Option<Glyph> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+        DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+        DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL, GdiFlush, OUT_TT_PRECIS, SelectObject,
+        SetBkMode, SetTextColor, TRANSPARENT,
+    };
+    use windows::core::w;
 
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        size: u32,
-        width: i32,
-        height: i32,
-        planes: u16,
-        bit_count: u16,
-        compression: u32,
-        size_image: u32,
-        x_pels_per_meter: i32,
-        y_pels_per_meter: i32,
-        clr_used: u32,
-        clr_important: u32,
-    }
+    let width = if char_columns(c) == 2 { WIDE_W } else { NARROW_W };
+    let height = GLYPH_H;
 
-    #[repr(C)]
-    struct BitmapInfo {
-        header: BitmapInfoHeader,
-        colors: [u32; 1],
-    }
-
-    #[repr(C)]
-    struct GdiSize {
-        cx: i32,
-        cy: i32,
-    }
-
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
-        fn DeleteDC(hdc: *mut c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut c_void,
-            info: *const BitmapInfo,
-            usage: u32,
-            bits: *mut *mut c_void,
-            section: *mut c_void,
-            offset: u32,
-        ) -> *mut c_void;
-        fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
-        fn DeleteObject(object: *mut c_void) -> i32;
-        #[allow(clippy::too_many_arguments)]
-        fn CreateFontW(
-            height: i32,
-            width: i32,
-            escapement: i32,
-            orientation: i32,
-            weight: i32,
-            italic: u32,
-            underline: u32,
-            strikeout: u32,
-            charset: u32,
-            out_precision: u32,
-            clip_precision: u32,
-            quality: u32,
-            pitch_and_family: u32,
-            face: *const u16,
-        ) -> *mut c_void;
-        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
-        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
-        fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
-        fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
-        fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
-        fn GdiFlush() -> i32;
-    }
-
-    const TRANSPARENT: i32 = 1;
-    const ANTIALIASED_QUALITY: u32 = 4;
-    const FW_NORMAL: i32 = 400;
-
-    fn installed(families: &[&str]) -> Vec<u16> {
-        let wide = |name: &str| name.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        // SAFETY: self-owned DC and font objects, deleted before returning.
-        let found = unsafe {
-            let dc = CreateCompatibleDC(std::ptr::null_mut());
-            if dc.is_null() {
-                return wide(families[0]);
-            }
-            let found = families.iter().copied().find(|family| {
-                let asked = wide(family);
-                let font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, 0, 0, asked.as_ptr());
-                if font.is_null() {
-                    return false;
-                }
-                let old = SelectObject(dc, font);
-                if old.is_null() {
-                    DeleteObject(font);
-                    return false;
-                }
-                let mut got = [0u16; 64];
-                let len = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
-                SelectObject(dc, old);
-                DeleteObject(font);
-                let len = usize::try_from(len).unwrap_or(0).min(got.len());
-                let got = String::from_utf16_lossy(&got[..len]);
-                got.trim_end_matches('\0').eq_ignore_ascii_case(family)
-            });
-            DeleteDC(dc);
-            found
-        };
-        wide(found.unwrap_or(families[0]))
-    }
-
-    fn face_for(c: char, traditional_cjk: bool) -> &'static [u16] {
-        static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
-        if larp_core::i18n::char_width(c) == 2 {
-            if traditional_cjk {
-                CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
-            } else {
-                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
-            }
-        } else {
-            LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
-        }
-    }
-
-    type CacheKey = (char, u32, u32, bool);
-
-    pub(super) fn rasterize(
-        c: char,
-        width_px: u32,
-        height_px: u32,
-        traditional_cjk: bool,
-    ) -> Option<Vec<u8>> {
-        if width_px == 0 || height_px == 0 {
+    // SAFETY: Win32 GDI calls on a private memory DC and DIB section; every
+    // created object is unselected and deleted before returning.
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
             return None;
         }
-        static CACHE: OnceLock<Mutex<HashMap<CacheKey, Vec<u8>>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (c, width_px, height_px, traditional_cjk);
-        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some(hit.clone());
-        }
-
-        let face = face_for(c, traditional_cjk);
-        let mut utf16 = [0u16; 2];
-        let units = c.encode_utf16(&mut utf16);
-        let count = units.len() as i32;
-
-        // Font height slightly below cell height so ascenders/descenders fit cleanly.
-        let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
-
-        let info = BitmapInfo {
-            header: BitmapInfoHeader {
-                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                width: width_px as i32,
-                height: -(height_px as i32),
-                planes: 1,
-                bit_count: 32,
-                compression: 0,
-                size_image: 0,
-                x_pels_per_meter: 0,
-                y_pels_per_meter: 0,
-                clr_used: 0,
-                clr_important: 0,
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
             },
-            colors: [0],
+            ..Default::default()
         };
-
-        let mut alpha = Vec::new();
-        // SAFETY: DC, DIB section, and font are owned by this call and released before return.
-        let ok = unsafe {
-            let dc = CreateCompatibleDC(std::ptr::null_mut());
-            if dc.is_null() {
-                return None;
-            }
-            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(dc, &info, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
-            if bmp.is_null() || bits_ptr.is_null() {
-                if !bmp.is_null() {
-                    DeleteObject(bmp);
-                }
-                DeleteDC(dc);
-                return None;
-            }
-            let old_bmp = SelectObject(dc, bmp);
-            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
-            if font.is_null() {
-                SelectObject(dc, old_bmp);
-                DeleteObject(bmp);
-                DeleteDC(dc);
-                return None;
-            }
-            let old_font = SelectObject(dc, font);
-
-            let total = (width_px * height_px) as usize;
-            std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, 0x00FF_FFFF);
-
-            let mut extent = GdiSize { cx: 0, cy: 0 };
-            GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut extent);
-            let x = ((width_px as i32 - extent.cx) / 2).max(0);
-            let y = ((height_px as i32 - extent.cy) / 2).max(0);
-            TextOutW(dc, x, y, units.as_ptr(), count);
-            GdiFlush();
-
-            let raw = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), total);
-            alpha.reserve(total);
-            for &pixel in raw {
-                let r = (pixel >> 16) & 0xFF;
-                let g = (pixel >> 8) & 0xFF;
-                let b = pixel & 0xFF;
-                let lum = ((r + 2 * g + b) / 4) as u8;
-                alpha.push(lum);
-            }
-
-            SelectObject(dc, old_font);
-            DeleteObject(font);
-            SelectObject(dc, old_bmp);
-            DeleteObject(bmp);
-            DeleteDC(dc);
-            true
-        };
-
-        if !ok {
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc);
             return None;
         }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
-        Some(alpha)
+        let old_bmp = SelectObject(hdc, hbmp.into());
+        let hfont = CreateFontW(
+            -16,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Microsoft YaHei UI"),
+        );
+        let old_font = if !hfont.is_invalid() {
+            Some(SelectObject(hdc, hfont.into()))
+        } else {
+            None
+        };
+
+        let count = width * height;
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, count * 4);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+
+        let mut utf16 = [0u16; 2];
+        let slice = c.encode_utf16(&mut utf16);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        let _ = DrawTextW(
+            hdc,
+            slice,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let _ = GdiFlush();
+
+        let raw = std::slice::from_raw_parts(bits.cast::<u8>(), count * 4);
+        let mut alpha = Vec::with_capacity(count);
+        for px in raw.chunks_exact(4) {
+            // BGRA: pick the max channel as antialiased coverage.
+            alpha.push(px[0].max(px[1]).max(px[2]));
+        }
+
+        if let Some(prev) = old_font {
+            SelectObject(hdc, prev);
+        }
+        if !hfont.is_invalid() {
+            let _ = DeleteObject(hfont.into());
+        }
+        SelectObject(hdc, old_bmp);
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(hdc);
+
+        Some(Glyph {
+            width,
+            height,
+            alpha,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn rasterize_gdi(_c: char) -> Option<Glyph> {
+    None
+}
+
+/// Returns the cached grayscale glyph bitmap for `c`: hand-drawn Scale2x for
+/// printable ASCII, or GDI-rasterized (e.g. Microsoft YaHei UI) for CJK and
+/// other Unicode characters.
+pub(crate) fn glyph(c: char) -> std::sync::Arc<Glyph> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<char, Arc<Glyph>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&c) {
+        return Arc::clone(hit);
+    }
+
+    let made = if (0x20..0x7F).contains(&(c as u32)) {
+        let grid = ascii_glyph(c);
+        let mut alpha = Vec::with_capacity(NARROW_W * GLYPH_H);
+        for row in grid {
+            for on in row {
+                alpha.push(if on { 255 } else { 0 });
+            }
+        }
+        Glyph {
+            width: NARROW_W,
+            height: GLYPH_H,
+            alpha,
+        }
+    } else {
+        rasterize_gdi(c).unwrap_or_else(box_glyph)
+    };
+
+    let arc = Arc::new(made);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(c, Arc::clone(&arc));
+    arc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_glyphs_are_wide_and_rasterize_on_windows() {
+        assert_eq!(char_columns('A'), 1);
+        assert_eq!(char_columns('设'), 2);
+        assert_eq!(display_width("设置 Settings"), 4 + 1 + 8);
+        let g = glyph('设');
+        assert_eq!(g.width, WIDE_W);
+        assert_eq!(g.height, GLYPH_H);
+        assert!(
+            g.alpha.iter().any(|&a| a > 128),
+            "expected non-empty rasterized Chinese glyph"
+        );
     }
 }
