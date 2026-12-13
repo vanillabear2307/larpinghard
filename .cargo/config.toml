@@ -3,3 +3,8 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+[target.x86_64-pc-windows-msvc]
+# Native Ryzen 5 5600X (Zen 3) codegen: enables AVX2, FMA3, BMI2, POPCNT, LZCNT,
+# and Zen 3 instruction scheduling across larp-gpu, larp-hle, and larp-formats.
+rustflags = ["-C", "target-cpu=znver3"]
