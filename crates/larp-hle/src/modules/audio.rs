@@ -60,6 +60,78 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    locked: bool,
+}
+
+fn audio_lock_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn audio_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(test) && audio_lock_enabled_value(std::env::var("LARP_AUDIO_LOCK").ok().as_deref())
+    })
+}
+
+/// Best-effort `VirtualLock` for large APU audio heap blocks so Windows does not
+/// page out audio buffers on 16 GB RAM systems (prevents ~1 ms page-fault dropouts).
+fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
+    if !audio_lock_enabled() || size < (1 << 20) {
+        return false;
+    }
+    type GetCurrentProcessFn = unsafe extern "system" fn() -> *mut c_void;
+    type GetWsFn = unsafe extern "system" fn(*mut c_void, *mut usize, *mut usize, *mut u32) -> i32;
+    type SetWsFn = unsafe extern "system" fn(*mut c_void, usize, usize, u32) -> i32;
+    type VirtualLockFn = unsafe extern "system" fn(*const c_void, usize) -> i32;
+
+    if let (Some(get_proc), Some(get_ws), Some(set_ws)) = (
+        crate::host::function("kernel32.dll", "GetCurrentProcess"),
+        crate::host::function("kernel32.dll", "GetProcessWorkingSetSizeEx"),
+        crate::host::function("kernel32.dll", "SetProcessWorkingSetSizeEx"),
+    ) {
+        // SAFETY: resolved System32 kernel32 exports with standard Win32 signatures.
+        unsafe {
+            let get_proc: GetCurrentProcessFn = std::mem::transmute(get_proc);
+            let get_ws: GetWsFn = std::mem::transmute(get_ws);
+            let set_ws: SetWsFn = std::mem::transmute(set_ws);
+            let proc = get_proc();
+            let (mut min_ws, mut max_ws, mut flags) = (0usize, 0usize, 0u32);
+            if get_ws(proc, &mut min_ws, &mut max_ws, &mut flags) != 0 {
+                let want_min = min_ws.saturating_add(size).saturating_add(64 << 20);
+                let want_max = max_ws.max(want_min.saturating_add(256 << 20));
+                let _ = set_ws(proc, want_min, want_max, 0);
+            }
+        }
+    }
+    let Some(vlock) = crate::host::function("kernel32.dll", "VirtualLock") else {
+        return false;
+    };
+    // SAFETY: `ptr` is a live allocation of `size` bytes; resolved kernel32 `VirtualLock`.
+    let ok = unsafe {
+        let vlock: VirtualLockFn = std::mem::transmute(vlock);
+        vlock(ptr.cast(), size) != 0
+    };
+    if size >= 32 << 20 {
+        tracing::info!(mb = size >> 20, locked = ok, "audio heap: kept in working set (LARP_AUDIO_LOCK)");
+    }
+    ok
+}
+
+fn unlock_audio_pages(ptr: *mut u8, size: usize) {
+    type VirtualUnlockFn = unsafe extern "system" fn(*const c_void, usize) -> i32;
+    if let Some(vunlock) = crate::host::function("kernel32.dll", "VirtualUnlock") {
+        // SAFETY: `ptr` was locked with `VirtualLock` for `size` bytes.
+        unsafe {
+            let vunlock: VirtualUnlockFn = std::mem::transmute(vunlock);
+            let _ = vunlock(ptr.cast(), size);
+        }
+    }
 }
 
 struct Heap {
@@ -129,13 +201,14 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
+    let locked = lock_audio_pages(ptr, layout.size());
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, locked });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
-        tracing::debug!(mb = size >> 20, at = ?ptr, "audio memory: given to the title from our allocator");
+        tracing::debug!(mb = size >> 20, at = ?ptr, locked, "audio memory: given to the title from our allocator");
     }
     Some((ptr, apu))
 }
@@ -148,6 +221,9 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
+    if block.locked {
+        unlock_audio_pages(ptr, block.layout.size());
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
 }
