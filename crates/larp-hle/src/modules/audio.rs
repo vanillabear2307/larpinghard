@@ -951,7 +951,7 @@ impl Xma {
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     fn disable(&self, index: u32) {
@@ -991,9 +991,10 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
+        let slot = &self.slots[index as usize];
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
-        let mut taken = lock(&self.slots[index as usize].ring);
+        let mut taken = lock(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
@@ -1005,20 +1006,37 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        // Refill freed ring blocks immediately from pre-decoded `voice.pcm`
+        // without blocking or running MDCT on the mixer thread (eliminates the
+        // ~1–2 ms park_timeout wakeup gap). Lock order `voice` -> `ring` is kept.
+        if blocks > 0
+            && lead_buffer_ms() != 0
+            && let Ok(mut guard) = slot.voice.try_lock()
+            && let Some(voice) = &mut *guard
+        {
+            while fill_ready_block(context, voice, &slot.ring) {}
+        }
+        wake_decoder_slot(index);
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_partition(busy, 0, 1);
+    }
+
+    fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) {
         if self.array == 0 {
             return;
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
-        }));
+        busy.extend(
+            (worker..self.slots.len())
+                .step_by(workers.max(1))
+                .map(|i| i as u32)
+                .filter(|&i| self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE),
+        );
         let mut active = 0;
         let mut first = true;
         let lead_ms = lead_buffer_ms();
@@ -1147,6 +1165,50 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     voice.trace.peak = peak;
     voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
+    publish(context, size, (write + 1) % size, ring);
+    true
+}
+
+/// Publishes one already-decoded block from `voice.pcm` into `context`'s ring
+/// without running MDCT decoding. Caller holds `voice` lock (not `ring` lock).
+fn fill_ready_block(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+    let words = {
+        let r = lock(ring);
+        context.snapshot(&r)
+    };
+    let size = words.field(0, 22, 5);
+    if size == 0 || words.field(1, 31, 1) == 0 {
+        return false;
+    }
+    if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+        return false;
+    }
+    let write = words.field(0, 27, 5) % size;
+    let Some(address) = step_output_address(words.get(7), write) else {
+        return false;
+    };
+    let Some(out) = heap_slice(address, BLOCK_BYTES) else {
+        return false;
+    };
+    let mut pcm_bytes = [0u8; BLOCK_BYTES];
+    let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
+    let (s0, s1) = voice.pcm.as_slices();
+    let n0 = take.min(s0.len());
+    let n1 = take - n0;
+    let dst = pcm_bytes.as_chunks_mut::<2>().0;
+    let mut peak = voice.trace.peak;
+    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+        peak = peak.max(sample.saturating_abs());
+        *dst_pair = sample.to_le_bytes();
+    }
+    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+        peak = peak.max(sample.saturating_abs());
+        *dst_pair = sample.to_le_bytes();
+    }
+    out.write_at(0, &pcm_bytes);
+    voice.trace.peak = peak;
+    voice.pcm.drain(..take);
+    voice.trace.produced += SAMPLES_PER_BLOCK / words.channels();
     publish(context, size, (write + 1) % size, ring);
     true
 }
@@ -1363,71 +1425,107 @@ fn voice_log(xma: &Xma) {
 /// (#1970). A user of many cores who rather keeps the decoder out of the
 /// way of everything sets 0. If the thread does not start, the log says so
 /// and there is nothing to wake.
-fn wake_decoder() {
-    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
-    static PARKED: AtomicBool = AtomicBool::new(false);
-    static DIRTY: AtomicBool = AtomicBool::new(false);
-    let Some(thread) = DECODER.get_or_init(|| {
+const XMA_WORKERS: usize = 2;
+
+struct DecoderFlags {
+    parked: AtomicBool,
+    dirty: AtomicBool,
+}
+
+struct DecoderWorker {
+    thread: std::thread::Thread,
+    flags: Arc<DecoderFlags>,
+}
+
+fn wake_decoder_slot(index: u32) {
+    static DECODERS: OnceLock<Vec<DecoderWorker>> = OnceLock::new();
+    let workers = DECODERS.get_or_init(|| {
         let explicit_priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map(|p| p.clamp(-2, 15));
-        decoder_thread(std::thread::Builder::new()
-            .name("larp XMA decoder".into())
-            .spawn(move || {
-                super::placement::console_float_mode();
-                #[cfg(windows)]
-                {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-                    };
-                    let target = explicit_priority.unwrap_or(THREAD_PRIORITY_TIME_CRITICAL);
-                    let critical = if target != 0 {
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), target) != 0 }
-                    } else {
-                        false
-                    };
-                    let mmcss = if target >= THREAD_PRIORITY_TIME_CRITICAL {
-                        crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")
-                            .is_some_and(|address| {
-                                type SetCharacteristics =
-                                    unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
-                                // SAFETY: resolved System32 export; static wide string.
-                                unsafe {
-                                    let set: SetCharacteristics = std::mem::transmute(address);
-                                    let mut index = 0;
-                                    !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
-                                }
-                            })
-                    } else {
-                        false
-                    };
-                    tracing::info!(priority = target, critical, mmcss, "XMA decoder thread priority");
-                }
-                let mut busy = Vec::new();
-                loop {
-                    DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
-                    xma().pump(&mut busy);
-                    if DIRTY.load(Ordering::Acquire) {
-                        continue;
+        let mut list = Vec::with_capacity(XMA_WORKERS);
+        for attempt in 0..XMA_WORKERS {
+            let worker_idx = list.len();
+            let flags = Arc::new(DecoderFlags {
+                parked: AtomicBool::new(false),
+                dirty: AtomicBool::new(false),
+            });
+            let flags_for_thread = Arc::clone(&flags);
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp XMA decoder {worker_idx}"))
+                .spawn(move || {
+                    let count = DECODERS.wait().len();
+                    super::placement::console_float_mode();
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+                        };
+                        let target = explicit_priority.unwrap_or(THREAD_PRIORITY_TIME_CRITICAL);
+                        let critical = if target != 0 {
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), target) != 0 }
+                        } else {
+                            false
+                        };
+                        let mmcss = if target >= THREAD_PRIORITY_TIME_CRITICAL {
+                            crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")
+                                .is_some_and(|address| {
+                                    type SetCharacteristics =
+                                        unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+                                    // SAFETY: resolved System32 export; static wide string.
+                                    unsafe {
+                                        let set: SetCharacteristics = std::mem::transmute(address);
+                                        let mut task_idx = 0;
+                                        !set(windows_sys::w!("Pro Audio"), &mut task_idx).is_null()
+                                    }
+                                })
+                        } else {
+                            false
+                        };
+                        tracing::info!(
+                            worker = worker_idx,
+                            priority = target,
+                            critical,
+                            mmcss,
+                            "XMA decoder thread priority"
+                        );
                     }
-                    PARKED.store(true, Ordering::SeqCst);
-                    if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    let mut busy = Vec::new();
+                    loop {
+                        flags_for_thread.dirty.store(false, Ordering::SeqCst);
+                        #[cfg(feature = "diagnostics")]
+                        if worker_idx == 0 {
+                            voice_log(&xma());
+                        }
+                        xma().pump_partition(&mut busy, worker_idx, count);
+                        if flags_for_thread.dirty.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        flags_for_thread.parked.store(true, Ordering::SeqCst);
+                        if !flags_for_thread.dirty.load(Ordering::SeqCst) {
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
+                        flags_for_thread.parked.store(false, Ordering::Release);
                     }
-                    PARKED.store(false, Ordering::Release);
-                }
-            }))
-    }) else {
+                });
+            if let Some(thread) = decoder_thread(spawned) {
+                list.push(DecoderWorker { thread, flags });
+            } else {
+                tracing::warn!(attempt, "XMA decoder worker failed to start");
+            }
+        }
+        list
+    });
+    if workers.is_empty() {
         return;
-    };
-    DIRTY.store(true, Ordering::SeqCst);
-    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
-        thread.unpark();
+    }
+    let w = &workers[index as usize % workers.len()];
+    w.flags.dirty.store(true, Ordering::SeqCst);
+    if w.flags.parked.load(Ordering::SeqCst) && w.flags.parked.swap(false, Ordering::AcqRel) {
+        w.thread.unpark();
     }
 }
 

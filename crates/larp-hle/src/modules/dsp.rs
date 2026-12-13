@@ -182,12 +182,26 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .spawn(move || {
                         crate::modules::placement::console_float_mode();
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
                         };
-                        // Keep FFT convolution reverb at HIGHEST on all CPUs so
-                        // heavy render/thin threads never preempt audio DSP.
+                        // Register DSP workers with TIME_CRITICAL + MMCSS "Pro Audio" so
+                        // heavy render/thin threads on 6C/12T CPUs never preempt audio DSP.
                         // SAFETY: this thread's own pseudo handle.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        let critical = unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0
+                        };
+                        let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")
+                            .is_some_and(|address| {
+                                type SetCharacteristics =
+                                    unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+                                // SAFETY: resolved System32 export; static wide string.
+                                unsafe {
+                                    let set: SetCharacteristics = std::mem::transmute(address);
+                                    let mut index = 0;
+                                    !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
+                                }
+                            });
+                        tracing::info!(worker = i, critical, mmcss, "DSP worker thread priority");
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }
