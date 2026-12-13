@@ -9,9 +9,24 @@ const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
 /// Seconds between looks and whether views are taken out; `None` off.
+/// Auto-enabled only when an NVIDIA `DXCache` folder exists on the host (on AMD
+/// GPUs, walking the 48-bit virtual address space finds 0 views while holding
+/// kernel address-space locks for several seconds per pass).
 fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
+    let v = match std::env::var("LARP_DRIVER_CACHE_TRIM") {
+        Ok(v) => v,
+        Err(_) => {
+            let has_nv_cache = std::env::var_os("LOCALAPPDATA")
+                .map(|d| std::path::PathBuf::from(d).join("NVIDIA").join("DXCache").is_dir())
+                .unwrap_or(false);
+            if !has_nv_cache {
+                return None;
+            }
+            "1".to_owned()
+        }
+    };
     match v.trim() {
+        "0" | "off" | "OFF" | "false" | "FALSE" => None,
         "report" => Some((60, false)),
         "1" => Some((60, true)),
         s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),

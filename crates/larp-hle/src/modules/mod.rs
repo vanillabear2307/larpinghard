@@ -8,6 +8,20 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($ty:ty, $size:expr, { $($field:ident : $offset:expr),* $(,)? }) => {
+        assert_eq!(std::mem::size_of::<$ty>(), $size, concat!("size of ", stringify!($ty)));
+        $(
+            assert_eq!(
+                std::mem::offset_of!($ty, $field),
+                $offset,
+                concat!("offset of ", stringify!($ty), "::", stringify!($field))
+            );
+        )*
+    };
+}
+
 pub mod apu;
 pub mod audio;
 pub mod bink;
