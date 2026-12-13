@@ -588,13 +588,20 @@ mod count {
         if active + enables + disables + reads == 0 {
             return;
         }
-        tracing::debug!(
-            "XMA since the last line: {active} contexts enabled at the decoder's last pass; the title's commands: \
-             {enables} enables, {disables} disables, {reads} reads, the longest wait of one for a context's lock \
-             {wait} us; {drained} reads left a ring empty whose context had input (the title took all that was \
-             decoded); the decoder's longest pass {pass} us, its longest rest between passes with contexts enabled \
-             {rest} us (2000 asked)"
-        );
+        if drained > 0 || rest > 10_000 {
+            tracing::info!(
+                "XMA underrun/stall check: {active} active, {reads} reads, {drained} drained, \
+                 lock_wait {wait} us, pass {pass} us, rest {rest} us (2000 asked)"
+            );
+        } else {
+            tracing::debug!(
+                "XMA since the last line: {active} contexts enabled at the decoder's last pass; the title's commands: \
+                 {enables} enables, {disables} disables, {reads} reads, the longest wait of one for a context's lock \
+                 {wait} us; {drained} reads left a ring empty whose context had input (the title took all that was \
+                 decoded); the decoder's longest pass {pass} us, its longest rest between passes with contexts enabled \
+                 {rest} us (2000 asked)"
+            );
+        }
     }
 }
 

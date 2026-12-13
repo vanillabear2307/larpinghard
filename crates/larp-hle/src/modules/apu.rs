@@ -272,12 +272,22 @@ fn threads() -> usize {
 fn raise_priority() {
     crate::modules::placement::console_float_mode();
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
     };
-    // Keep Opus decode at HIGHEST on all CPUs so heavy render/thin threads
-    // never preempt audio decoding and cause crackling.
+    // Register Opus workers with MMCSS "Pro Audio" and TIME_CRITICAL (matching XMA
+    // decoders in audio.rs) so GPU/render threads on 6C/12T CPUs cannot starve Opus audio.
     // SAFETY: this thread's own pseudo handle.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
+    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
+        type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+        // SAFETY: resolved System32 export; NUL-terminated class name lives statically.
+        unsafe {
+            let set: SetCharacteristics = std::mem::transmute(address);
+            let mut index = 0;
+            !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
+        }
+    });
+    tracing::info!(critical, mmcss, "Opus decoder thread priority");
 }
 
 fn workers() -> &'static [Mutex<Sender<Job>>] {
