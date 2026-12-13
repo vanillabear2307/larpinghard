@@ -821,12 +821,21 @@ pub(crate) fn register_raw_mouse(hwnd: HWND) {
     }
 }
 
-/// `WM_INPUT`: the mouse's motion, while captured.
+/// `WM_INPUT`: the mouse's motion and button state, while captured.
+/// Reading raw button flags on the dedicated raw-mouse thread keeps clicks
+/// working even when `window_proc` stops seeing mouse button messages.
 pub(crate) fn on_raw_input(lparam: isize) {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
         RIM_TYPEMOUSE,
     };
+    const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
+    const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
+    const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
+    const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
+    const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
+    const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
+
     let mut buf = [0u64; 8];
     let mut size = size_of_val(&buf) as u32;
     // SAFETY: a buffer large enough for a mouse's `RAWINPUT` (48 bytes).
@@ -849,6 +858,35 @@ pub(crate) fn on_raw_input(lparam: isize) {
     }
     // SAFETY: a mouse's data.
     let mouse = unsafe { &raw.data.mouse };
+    // SAFETY: `usButtonFlags` lives in the anonymous button union alongside `ulButtons`.
+    let flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+    if flags != 0 {
+        // SAFETY: plain query for left-handed button swap.
+        let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
+        let (l_bit, r_bit) = if swapped { (1 << 2, 1 << 1) } else { (1 << 1, 1 << 2) };
+        let m_bit = 1 << 4;
+        if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+            LATCHED.fetch_or(l_bit, Ordering::Relaxed);
+        }
+        if flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
+            LATCHED.fetch_and(!l_bit, Ordering::Relaxed);
+            SWALLOWED.fetch_and(!l_bit, Ordering::Relaxed);
+        }
+        if flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
+            LATCHED.fetch_or(r_bit, Ordering::Relaxed);
+        }
+        if flags & RI_MOUSE_RIGHT_BUTTON_UP != 0 {
+            LATCHED.fetch_and(!r_bit, Ordering::Relaxed);
+            SWALLOWED.fetch_and(!r_bit, Ordering::Relaxed);
+        }
+        if flags & RI_MOUSE_MIDDLE_BUTTON_DOWN != 0 {
+            LATCHED.fetch_or(m_bit, Ordering::Relaxed);
+        }
+        if flags & RI_MOUSE_MIDDLE_BUTTON_UP != 0 {
+            LATCHED.fetch_and(!m_bit, Ordering::Relaxed);
+            SWALLOWED.fetch_and(!m_bit, Ordering::Relaxed);
+        }
+    }
     // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
     if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
@@ -946,11 +984,11 @@ fn focused() -> bool {
 /// for a click the title is not to see: the one that takes the mouse back.
 pub(crate) fn on_button(message: u32) -> bool {
     let (bit, down) = match message {
-        wm::WM_LBUTTONDOWN => (1 << 1, true),
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => (1 << 1, true),
         wm::WM_LBUTTONUP => (1 << 1, false),
-        wm::WM_RBUTTONDOWN => (1 << 2, true),
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => (1 << 2, true),
         wm::WM_RBUTTONUP => (1 << 2, false),
-        wm::WM_MBUTTONDOWN => (1 << 4, true),
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => (1 << 4, true),
         wm::WM_MBUTTONUP => (1 << 4, false),
         _ => return false,
     };
@@ -961,7 +999,10 @@ pub(crate) fn on_button(message: u32) -> bool {
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
     }
     // A left click in the window while the player let the mouse go takes it back.
-    if message == wm::WM_LBUTTONDOWN && !mouse_captured() && !USER_WANTS.load(Ordering::Relaxed) {
+    if matches!(message, wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK)
+        && !mouse_captured()
+        && !USER_WANTS.load(Ordering::Relaxed)
+    {
         USER_WANTS.store(true, Ordering::Relaxed);
         return true;
     }
@@ -1011,6 +1052,28 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
     }
     if !mouse_captured() {
         return pad;
+    }
+    // Self-heal swallowed/latched bits if a button-up was missed across a focus change.
+    let latched = LATCHED.load(Ordering::Relaxed);
+    if latched != 0 {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // SAFETY: plain virtual-key queries.
+        let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
+        let (l_vk, r_vk) = if swapped { (0x02, 0x01) } else { (0x01, 0x02) };
+        let mut released = 0u32;
+        if latched & (1 << 1) != 0 && unsafe { GetAsyncKeyState(l_vk) } >= 0 {
+            released |= 1 << 1;
+        }
+        if latched & (1 << 2) != 0 && unsafe { GetAsyncKeyState(r_vk) } >= 0 {
+            released |= 1 << 2;
+        }
+        if latched & (1 << 4) != 0 && unsafe { GetAsyncKeyState(0x04) } >= 0 {
+            released |= 1 << 4;
+        }
+        if released != 0 {
+            LATCHED.fetch_and(!released, Ordering::Relaxed);
+            SWALLOWED.fetch_and(!released, Ordering::Relaxed);
+        }
     }
     let held = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
     let (lmb, rmb, mmb) = (held & 1 << 1 != 0, held & 1 << 2 != 0, held & 1 << 4 != 0);

@@ -83,6 +83,20 @@ fn aniso16() -> bool {
     })
 }
 
+/// The host's level bias for the console description's two, its LOD bias
+/// (word 11) and its secondary LOD bias (word 12): their sum, within what
+/// the host takes.
+///
+/// The title writes its upscaler's level bias into `MipLODBiasSecondary`
+/// (word 12); clamped to that field's range (`-2..1.9375`), summed with word
+/// 11, and clamped to host D3D12 bounds.
+fn level_bias(first: f32, second: f32) -> f32 {
+    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let sum = number(first) + number(second).clamp(SECOND.0, SECOND.1);
+    sum.clamp(-16.0, 15.99)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -97,10 +111,41 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{console, level_bias};
+
+    fn described(first: f32, second: f32) -> [u32; 27] {
+        let mut words = [0u32; 27];
+        words[11] = first.to_bits();
+        words[12] = second.to_bits();
+        words
+    }
+
+    #[test]
+    fn the_secondary_bias_reaches_the_host_sampler() {
+        assert_eq!(console(&described(0.0, -2.0)).MipLODBias, -2.0);
+        assert_eq!(console(&described(0.0, -1.585)).MipLODBias, -1.585);
+        assert_eq!(console(&described(0.0, 0.0)).MipLODBias, 0.0);
+        assert_eq!(console(&described(0.5, 0.0)).MipLODBias, 0.5);
+        assert_eq!(console(&described(0.5, -1.5)).MipLODBias, -1.0);
+    }
+
+    #[test]
+    fn a_bias_stays_within_what_the_hardware_and_the_host_take() {
+        assert_eq!(level_bias(0.0, -2.585), -2.0);
+        assert_eq!(level_bias(0.0, 3.0), 1.9375);
+        assert_eq!(level_bias(-15.0, -2.0), -16.0);
+        assert_eq!(level_bias(15.0, 1.0), 15.99);
+        assert_eq!(level_bias(f32::NAN, -2.0), -2.0);
+        assert_eq!(level_bias(0.5, f32::INFINITY), 0.5);
+    }
 }

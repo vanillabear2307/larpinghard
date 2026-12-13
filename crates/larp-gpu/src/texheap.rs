@@ -63,7 +63,42 @@ unsafe extern "C" {
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+const BLOCK: u64 = 64 << 20;
+const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_STREAMING: u64 = 128 << 20;
+
+/// Picks the pool block size for the adapter's memory budget: 32 MiB on
+/// 10–12 GiB cards (or when free headroom is below 4 GiB) so city streaming
+/// wastes less heap slack and compacts earlier, or `LARP_TEXHEAP_BLOCK_MB`
+/// (clamped to 8..=256 MiB) when set explicitly.
+fn select_block_size(override_mb: Option<&str>, budget: Option<(u64, u64)>) -> u64 {
+    if let Some(mb) = override_mb
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+    {
+        return mb.clamp(8, 256) << 20;
+    }
+    match budget {
+        Some((b, used)) if b < (12 << 30) || b.saturating_sub(used) < (4 << 30) => BLOCK_COMPACT,
+        Some((b, _)) if b > (16 << 30) => BLOCK_STREAMING,
+        _ => BLOCK,
+    }
+}
+
+static CHOSEN_BLOCK: OnceLock<u64> = OnceLock::new();
+
+fn block_size_for(host: &crate::host::Host) -> u64 {
+    *CHOSEN_BLOCK.get_or_init(|| {
+        let override_val = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
+        let mem = host.video_memory().map(|[budget, used, ..]| (budget, used));
+        select_block_size(override_val.as_deref(), mem)
+    })
+}
+
+/// The block size in bytes used by [`texture`] when checking growth headroom.
+pub(crate) fn current_block() -> u64 {
+    CHOSEN_BLOCK.get().copied().unwrap_or(BLOCK)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +120,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    let block = block_size_for(host);
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +130,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        current_block() >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +156,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(current_block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -188,4 +224,21 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, BLOCK_COMPACT, BLOCK_STREAMING, select_block_size};
+
+    #[test]
+    fn tight_vram_cards_pick_compact_32mb_blocks() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(select_block_size(None, None), BLOCK);
+        assert_eq!(select_block_size(None, Some((10900 << 20, 2000 << 20))), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, Some((12 * GIB, 2 * GIB))), BLOCK);
+        assert_eq!(select_block_size(None, Some((12 * GIB, 9 * GIB))), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, Some((20 * GIB, 2 * GIB))), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("64"), Some((10 * GIB, 2 * GIB))), 64 << 20);
+        assert_eq!(select_block_size(Some("2"), Some((10 * GIB, 2 * GIB))), 8 << 20);
+    }
 }

@@ -187,8 +187,8 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
             }
             return Some(1);
         }
-        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP | wm::WM_MBUTTONDOWN
-        | wm::WM_MBUTTONUP => {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK
+        | wm::WM_RBUTTONUP | wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK | wm::WM_MBUTTONUP => {
             if mnk::on_button(message) {
                 return Some(0);
             }
